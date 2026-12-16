@@ -1,0 +1,32 @@
+# @package _global_
+
+defaults:
+  - override /model: fusion_module_nowifi
+
+task_name: "proto_b_nowifi"
+tags: ["proto_b", "nowifi"]
+test: True
+
+data:
+  split_protocol: "contiguous_guard"
+  legacy_val_is_none: False
+
+trainer:
+  min_epochs: 100
+  max_epochs: 500
+  check_val_every_n_epoch: 1
+
+callbacks:
+  model_checkpoint:
+    monitor: "val/total_mae"
+    mode: "min"
+    save_top_k: 1
+    save_last: True
+  early_stopping:
+    monitor: "val/total_mae"
+    patience: 100
+    mode: "min"
+
+logger:
+  tensorboard:
+    name: "proto_b_nowifi"

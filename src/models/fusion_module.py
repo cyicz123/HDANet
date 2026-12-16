@@ -1,244 +1,268 @@
-from typing import Any, Dict, Tuple
 from functools import partial
+from typing import Any, Dict, Optional, Tuple
+
 import torch
 from lightning import LightningModule
-from torchmetrics import MeanAbsoluteError, MeanSquaredError
-from torchmetrics.metric import Metric
+from torchmetrics import MeanAbsoluteError, MeanSquaredError, Metric
+
+
+class CrowdTotalMAPE(Metric):
+    """Epoch-level total count MAPE (%) or accuracy (100 - MAPE) with clamped denominator."""
+
+    full_state_update = False
+
+    def __init__(self, as_accuracy: bool = False) -> None:
+        super().__init__()
+        self.as_accuracy = as_accuracy
+        self.add_state(
+            "sum_ape",
+            default=torch.tensor(0.0, dtype=torch.float64),
+            dist_reduce_fx="sum",
+        )
+        self.add_state(
+            "total",
+            default=torch.tensor(0, dtype=torch.long),
+            dist_reduce_fx="sum",
+        )
+
+    def update(self, preds: torch.Tensor, targets: torch.Tensor) -> None:
+        denom = torch.clamp(targets.to(torch.float64), min=1e-6)
+        ape = torch.abs(preds.to(torch.float64) - targets.to(torch.float64)) / denom
+        self.sum_ape += torch.sum(ape)
+        self.total += targets.numel()
+
+    def compute(self) -> torch.Tensor:
+        mape = (self.sum_ape / torch.clamp(self.total, min=1)) * 100.0
+        if self.as_accuracy:
+            return 100.0 - mape
+        return mape
 
 
 class FusionLitModule(LightningModule):
-    """Example of a `LightningModule` for MNIST classification.
-
-    A `LightningModule` organizes your PyTorch code into 6 sections:
-        - Computations (init).
-        - Train loop (training_step)
-        - Validation loop (validation_step)
-        - Test loop (test_step)
-        - Prediction Loop (predict_step)
-        - Optimizers and LR Schedulers (configure_optimizers)
-
-    Docs:
-        https://lightning.ai/docs/pytorch/latest/common/lightning_module.html
-    """
+    """LightningModule for multi-modal WiFi + video 5-zone crowd counting."""
 
     def __init__(
         self,
-        net: torch.nn.Module,
-        optimizer: torch.optim.Optimizer,
-        scheduler: torch.optim.lr_scheduler,
+        net: Optional[torch.nn.Module],
+        optimizer: Any,
+        scheduler: Any,
         compile: bool,
     ) -> None:
-        """Initialize a `MNISTLitModule`.
-
-        :param net: The model to train.
-        :param optimizer: The optimizer to use for training.
-        :param scheduler: The learning rate scheduler to use for training.
-        """
         super().__init__()
-
-        # this line allows to access init params with 'self.hparams' attribute
-        # also ensures init params will be stored in ckpt
         self.save_hyperparameters(logger=False, ignore=["net"])
 
         self.net = net
-
-        # loss function
         self.criterion = torch.nn.MSELoss()
 
-        # metric objects for calculating MAE and MSE
         self.train_mae = MeanAbsoluteError()
         self.train_mse = MeanSquaredError()
-        
-        # for averaging loss across batches
         self.train_loss = MeanSquaredError()
         self.val_loss = MeanSquaredError()
+        self.test_loss = MeanSquaredError()
 
-        # new metrics logic for validation
-        self.is_multicam = hasattr(self.net, "video_list") 
+        self.is_multicam = hasattr(self.net, "video_list")
         if self.is_multicam:
-            self.video_list = self.net.video_list
-            self.num_cameras = self.net.output_size
-            
-            val_metrics = {}
-            for i in range(self.num_cameras):
-                cam_id = self.video_list[i]
-                val_metrics[f"c{cam_id}_mae"] = MeanAbsoluteError()
-                val_metrics[f"c{cam_id}_mse"] = MeanSquaredError()
-            
-            val_metrics["total_mae"] = MeanAbsoluteError()
-            val_metrics["total_mse"] = MeanSquaredError()
-            
-            self.val_metrics = torch.nn.ModuleDict(val_metrics)
+            self.video_list = list(self.net.video_list)
+            self.fusion_video_scheme = int(
+                getattr(self.net, "fusion_video_scheme", len(self.video_list))
+            )
+            self.num_cameras = int(self.net.output_size)
+            self.input_cameras = list(self.video_list[: self.fusion_video_scheme])
+            self.seen_indices = [
+                cam_id - 1 for cam_id in self.input_cameras if 1 <= cam_id <= self.num_cameras
+            ]
+            self.unseen_indices = [
+                idx for idx in range(self.num_cameras) if idx not in self.seen_indices
+            ]
+
+            self.val_metrics = self._build_eval_metrics()
+            self.test_metrics = self._build_eval_metrics()
         else:
-            # single camera case, use existing metrics
             self.val_mae = MeanAbsoluteError()
             self.val_mse = MeanSquaredError()
+            self.test_mae = MeanAbsoluteError()
+            self.test_mse = MeanSquaredError()
 
+    def _build_eval_metrics(self) -> torch.nn.ModuleDict:
+        metrics: Dict[str, Metric] = {}
+        for i in range(self.num_cameras):
+            metrics[f"s{i + 1}_mae"] = MeanAbsoluteError()
+            metrics[f"s{i + 1}_mse"] = MeanSquaredError()
+        metrics["total_mae"] = MeanAbsoluteError()
+        metrics["total_mse"] = MeanSquaredError()
+        metrics["total_mape"] = CrowdTotalMAPE(as_accuracy=False)
+        metrics["total_acc"] = CrowdTotalMAPE(as_accuracy=True)
+        metrics["seen_mae"] = MeanAbsoluteError()
+        if len(self.unseen_indices) > 0:
+            metrics["unseen_mae"] = MeanAbsoluteError()
+        return torch.nn.ModuleDict(metrics)
+
+    def _reset_eval_metrics(
+        self,
+        loss_metric: Metric,
+        metrics_dict: Optional[torch.nn.ModuleDict],
+        single_mae: Optional[Metric],
+        single_mse: Optional[Metric],
+    ) -> None:
+        loss_metric.reset()
+        if self.is_multicam and metrics_dict is not None:
+            for metric in metrics_dict.values():
+                metric.reset()
+        elif single_mae is not None and single_mse is not None:
+            single_mae.reset()
+            single_mse.reset()
 
     def forward(self, x: Any) -> torch.Tensor:
-        """Perform a forward pass through the model `self.net`.
-
-        :param x: A tensor of images.
-        :return: A tensor of logits.
-        """
         return self.net(x)
 
     def on_train_start(self) -> None:
-        """训练开始时调用的 Lightning 钩子函数。"""
-        # 默认情况下，Lightning 会在训练开始前执行验证步骤的健全性检查，
-        # 因此需要确保验证指标被重置
-        self.val_loss.reset()
-        if self.is_multicam:
-            for metric in self.val_metrics.values():
-                metric.reset()
-        else:
-            self.val_mae.reset()
-            self.val_mse.reset()
+        self._reset_eval_metrics(
+            self.val_loss,
+            getattr(self, "val_metrics", None),
+            getattr(self, "val_mae", None),
+            getattr(self, "val_mse", None),
+        )
+
+    def on_test_start(self) -> None:
+        self._reset_eval_metrics(
+            self.test_loss,
+            getattr(self, "test_metrics", None),
+            getattr(self, "test_mae", None),
+            getattr(self, "test_mse", None),
+        )
 
     def model_step(
         self, batch: Tuple[Any, Any]
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Perform a single model step on a batch of data.
-
-        :param batch: A batch of data (a tuple) containing the input tensor of images and target labels.
-
-        :return: A tuple containing (in order):
-            - A tensor of losses.
-            - A tensor of predictions.
-            - A tensor of target labels.
-        """
         x, y = batch
         targets = y.contiguous()
         preds = self.forward(x).contiguous()
         loss = self.criterion(preds, targets)
         return loss, preds, targets
 
-    def training_step(
-        self, batch: Tuple[Any, Any], batch_idx: int
-    ) -> torch.Tensor:
-        """Perform a single training step on a batch of data from the training set.
-
-        :param batch: A batch of data (a tuple) containing the input tensor of images and target labels.
-        :param batch_idx: The index of the current batch.
-        :return: A tensor of losses.
-        """
+    def training_step(self, batch: Tuple[Any, Any], batch_idx: int) -> torch.Tensor:
         loss, preds, targets = self.model_step(batch)
 
-        # update and log metrics
         self.train_loss(preds, targets)
         self.train_mae(preds, targets)
         self.train_mse(preds, targets)
         self.log("train/loss", self.train_loss, on_step=False, on_epoch=True, prog_bar=True)
         self.log("train/mae", self.train_mae, on_step=False, on_epoch=True, prog_bar=True)
         self.log("train/mse", self.train_mse, on_step=False, on_epoch=True, prog_bar=True)
-
-        # return loss or backpropagation will fail
         return loss
 
-    def on_train_epoch_end(self) -> None:
-        "Lightning hook that is called when a training epoch ends."
-        pass
+    def _eval_step(
+        self,
+        batch: Tuple[Any, Any],
+        prefix: str,
+        loss_metric: Metric,
+        metrics_dict: Optional[torch.nn.ModuleDict],
+        single_mae: Optional[Metric],
+        single_mse: Optional[Metric],
+    ) -> None:
+        _, preds, targets = self.model_step(batch)
 
-    def validation_step(self, batch: Tuple[Any, Any], batch_idx: int) -> None:
-        """Perform a single validation step on a batch of data from the validation set.
+        loss_metric.update(preds, targets)
+        self.log(f"{prefix}/loss", loss_metric, on_step=False, on_epoch=True, prog_bar=True)
 
-        :param batch: A batch of data (a tuple) containing the input tensor of images and target labels.
-        :param batch_idx: The index of the current batch.
-        """
-        loss, preds, targets = self.model_step(batch)
-
-        # update and log metrics
-        self.val_loss(preds, targets)
-        self.log("val/loss", self.val_loss, on_step=False, on_epoch=True, prog_bar=True)
-
-        if self.is_multicam:
-            # per-camera metrics
+        if self.is_multicam and metrics_dict is not None:
             for i in range(self.num_cameras):
-                cam_id = self.video_list[i]
-                self.val_metrics[f"c{cam_id}_mae"].update(preds[:, i], targets[:, i])
-                self.val_metrics[f"c{cam_id}_mse"].update(preds[:, i], targets[:, i])
+                metrics_dict[f"s{i + 1}_mae"].update(preds[:, i], targets[:, i])
+                metrics_dict[f"s{i + 1}_mse"].update(preds[:, i], targets[:, i])
 
-            # total metrics
             total_preds = torch.sum(preds, dim=1)
             total_targets = torch.sum(targets, dim=1)
-            self.val_metrics["total_mae"].update(total_preds, total_targets)
-            self.val_metrics["total_mse"].update(total_preds, total_targets)
+            metrics_dict["total_mae"].update(total_preds, total_targets)
+            metrics_dict["total_mse"].update(total_preds, total_targets)
+            metrics_dict["total_mape"].update(total_preds, total_targets)
+            metrics_dict["total_acc"].update(total_preds, total_targets)
 
-            # log all metrics
-            self.log_dict({f"val/{k}": v for k, v in self.val_metrics.items()}, on_step=False, on_epoch=True)
-        else:  # single camera
-            self.val_mae.update(preds, targets)
-            self.val_mse.update(preds, targets)
-            self.log("val/mae", self.val_mae, on_step=False, on_epoch=True, prog_bar=True)
-            self.log("val/mse", self.val_mse, on_step=False, on_epoch=True, prog_bar=True)
+            if self.seen_indices:
+                seen_preds = torch.sum(preds[:, self.seen_indices], dim=1)
+                seen_targets = torch.sum(targets[:, self.seen_indices], dim=1)
+            else:
+                seen_preds = torch.zeros_like(total_preds)
+                seen_targets = torch.zeros_like(total_targets)
+            metrics_dict["seen_mae"].update(seen_preds, seen_targets)
 
+            if len(self.unseen_indices) > 0:
+                unseen_preds = torch.sum(preds[:, self.unseen_indices], dim=1)
+                unseen_targets = torch.sum(targets[:, self.unseen_indices], dim=1)
+                metrics_dict["unseen_mae"].update(unseen_preds, unseen_targets)
 
-    def on_validation_epoch_end(self) -> None:
-        "Lightning hook that is called when a validation epoch ends."
-        if self.is_multicam:
-            mae = self.val_metrics["total_mae"].compute()
-            self.log("val/total_mae", mae, prog_bar=True)
-        else:
-            mae = self.val_mae.compute()  # get current val mae
-            self.log("val/mae", mae, prog_bar=True)
+            for key, metric in metrics_dict.items():
+                self.log(
+                    f"{prefix}/{key}",
+                    metric,
+                    on_step=False,
+                    on_epoch=True,
+                    prog_bar=(key == "total_mae"),
+                )
+        elif single_mae is not None and single_mse is not None:
+            single_mae.update(preds, targets)
+            single_mse.update(preds, targets)
+            self.log(f"{prefix}/mae", single_mae, on_step=False, on_epoch=True, prog_bar=True)
+            self.log(f"{prefix}/mse", single_mse, on_step=False, on_epoch=True, prog_bar=True)
 
+    def validation_step(self, batch: Tuple[Any, Any], batch_idx: int) -> None:
+        self._eval_step(
+            batch=batch,
+            prefix="val",
+            loss_metric=self.val_loss,
+            metrics_dict=getattr(self, "val_metrics", None),
+            single_mae=getattr(self, "val_mae", None),
+            single_mse=getattr(self, "val_mse", None),
+        )
+
+    def test_step(self, batch: Tuple[Any, Any], batch_idx: int) -> None:
+        self._eval_step(
+            batch=batch,
+            prefix="test",
+            loss_metric=self.test_loss,
+            metrics_dict=getattr(self, "test_metrics", None),
+            single_mae=getattr(self, "test_mae", None),
+            single_mse=getattr(self, "test_mse", None),
+        )
 
     def setup(self, stage: str) -> None:
-        """Lightning hook that is called at the beginning of fit (train + validate), validate,
-        test, or predict.
-
-        This is a good place to setup your model definions, optimizers, schedulers, etc.
-        """
         if self.hparams.compile and stage == "fit":
             self.net = torch.compile(self.net)
 
     def configure_optimizers(self) -> Dict[str, Any]:
-        """Choose what optimizers and learning-rate schedulers to use in your optimization.
-        Normally you'd need one. But in the case of GANs or similar you might have multiple.
-
-        Examples:
-            https://lightning.ai/docs/pytorch/latest/common/lightning_module.html#configure-optimizers
-
-        :return: A dict containing the configured optimizers and learning-rate schedulers to be used by the
-            `Trainer`.
-        """
         optimizer = self.hparams.optimizer(params=self.trainer.model.parameters())
         if self.hparams.scheduler is not None:
             scheduler_partial = self.hparams.scheduler
 
-            # Special handling for SequentialLR which has nested schedulers that need the optimizer
             if (
                 isinstance(scheduler_partial, partial)
                 and scheduler_partial.func is torch.optim.lr_scheduler.SequentialLR
             ):
                 child_partials = scheduler_partial.keywords.get("schedulers", [])
                 milestones = scheduler_partial.keywords.get("milestones", [])
-                
                 instantiated_children = [p(optimizer=optimizer) for p in child_partials]
-                
                 scheduler = torch.optim.lr_scheduler.SequentialLR(
-                    optimizer=optimizer, schedulers=instantiated_children, milestones=milestones
+                    optimizer=optimizer,
+                    schedulers=instantiated_children,
+                    milestones=milestones,
                 )
             else:
-                # Standard instantiation for simple schedulers
                 scheduler = scheduler_partial(optimizer=optimizer)
 
-            lr_scheduler_config = {
+            lr_scheduler_config: Dict[str, Any] = {
                 "scheduler": scheduler,
                 "interval": "epoch",
                 "frequency": 1,
             }
-            # For ReduceLROnPlateau, a monitor is required.
             if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
                 lr_scheduler_config["monitor"] = "val/loss"
-            
+
             return {
                 "optimizer": optimizer,
                 "lr_scheduler": lr_scheduler_config,
             }
-            
+
         return {"optimizer": optimizer}
 
 
 if __name__ == "__main__":
-    _ = FusionLitModule(None, None, None, None)
+    _ = FusionLitModule(None, None, None, False)

@@ -8,12 +8,11 @@ max_epochs: 500
 accelerator: gpu
 devices: 1
 
-# 混合精度训练以加速
-precision: 16
+# 32-true eliminates FP16 precision loss/overflow on large count MSE
+precision: "32-true"
 
 # 每N个训练周期执行一次验证
 check_val_every_n_epoch: 3
 
 # 设为True以确保结果确定性
-# 会降低训练速度，但比仅设置随机种子更可复现
 deterministic: True

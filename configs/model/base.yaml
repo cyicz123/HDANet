@@ -21,11 +21,9 @@ scheduler:
 
     - _target_: torch.optim.lr_scheduler.CosineAnnealingLR
       _partial_: true
-      # T_max should be total_epochs - warmup_epochs.
-      # For example, if total epochs is 50, T_max should be 45.
       T_max: 495
       eta_min: 1e-7 # Minimum learning rate
 
   milestones: [5] # Switch schedulers after 5 epochs
 
-compile: true
+compile: false

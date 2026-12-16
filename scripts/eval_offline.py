@@ -1,0 +1,292 @@
+import argparse
+import json
+import os
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+import hydra
+import numpy as np
+import rootutils
+import scipy.io as scio
+import torch
+from hydra import compose, initialize_config_dir
+from hydra.core.global_hydra import GlobalHydra
+from omegaconf import open_dict
+from torch.utils.data import DataLoader
+
+rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
+
+from src.data.fusion_datamodule import (
+    FusionArrayDataset,
+    FusionDataModule,
+    get_protocol_b_splits,
+    load_labels_array,
+    load_split_indices,
+    load_wifi_array,
+)
+from src.models.components.detection_lenet import DetectionLeNet
+from src.models.components.pretrained_utils import load_pretrained_state_dict
+from src.utils import validate_datamodule_model_contract
+
+
+def resolve_device(device_arg: str) -> torch.device:
+    if device_arg == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device_arg)
+
+
+def compute_crowd_metrics(
+    preds: np.ndarray,
+    targets: np.ndarray,
+    gt_total_raw: np.ndarray,
+    video_list: Sequence[int],
+    fusion_video_scheme: int,
+) -> Dict[str, Any]:
+    """Compute canonical 5-zone, total, MAPE/Acc, seen, and unseen metrics with GT check."""
+    preds_f = np.asarray(preds, dtype=np.float64)
+    targets_f = np.asarray(targets, dtype=np.float64)
+    gt_total_f = np.asarray(gt_total_raw, dtype=np.float64)
+
+    if preds_f.shape != targets_f.shape or preds_f.ndim != 2 or preds_f.shape[1] != 5:
+        raise ValueError(
+            f"Expected preds and targets shaped (N, 5), got {preds_f.shape} and {targets_f.shape}"
+        )
+    if not np.allclose(targets_f.sum(axis=1), gt_total_f, atol=1e-4):
+        raise AssertionError("GT identity failed: sum(S1..S5) != Total in evaluated split.")
+
+    metrics: Dict[str, float] = {}
+    for i in range(5):
+        diff = preds_f[:, i] - targets_f[:, i]
+        metrics[f"s{i + 1}_mae"] = float(np.mean(np.abs(diff)))
+        metrics[f"s{i + 1}_mse"] = float(np.mean(diff ** 2))
+
+    total_preds = preds_f.sum(axis=1)
+    total_targets = targets_f.sum(axis=1)
+    total_diff = total_preds - total_targets
+    metrics["total_mae"] = float(np.mean(np.abs(total_diff)))
+    metrics["total_mse"] = float(np.mean(total_diff ** 2))
+
+    denom = np.maximum(total_targets, 1e-6)
+    total_mape = float(np.mean(np.abs(total_diff) / denom) * 100.0)
+    metrics["total_mape"] = total_mape
+    metrics["total_acc"] = float(100.0 - total_mape)
+
+    input_cameras = [int(c) for c in list(video_list)[:fusion_video_scheme]]
+    seen_indices = [c - 1 for c in input_cameras if 1 <= c <= 5]
+    unseen_indices = [i for i in range(5) if i not in seen_indices]
+
+    if seen_indices:
+        seen_diff = preds_f[:, seen_indices].sum(axis=1) - targets_f[:, seen_indices].sum(axis=1)
+        metrics["seen_mae"] = float(np.mean(np.abs(seen_diff)))
+    else:
+        metrics["seen_mae"] = 0.0
+
+    if unseen_indices:
+        unseen_diff = preds_f[:, unseen_indices].sum(axis=1) - targets_f[:, unseen_indices].sum(axis=1)
+        metrics["unseen_mae"] = float(np.mean(np.abs(unseen_diff)))
+    else:
+        metrics["unseen_mae"] = 0.0
+
+    return {
+        "metrics": metrics,
+        "seen_cameras": input_cameras,
+        "unseen_zones": [f"S{i + 1}" for i in unseen_indices],
+        "num_samples": int(len(targets_f)),
+        "gt_identity_verified": True,
+    }
+
+
+@torch.no_grad()
+def evaluate_fusion_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
+    project_root = rootutils.find_root(indicator=".project-root")
+    config_dir = str(project_root / "configs")
+    overrides = list(args.override or [])
+    if args.experiment:
+        overrides = [f"experiment={args.experiment}"] + overrides
+
+    GlobalHydra.instance().clear()
+    with initialize_config_dir(version_base="1.3", config_dir=config_dir):
+        cfg = compose(config_name=args.config_name, overrides=overrides)
+
+    with open_dict(cfg):
+        cfg.paths.root_dir = str(project_root)
+        cfg.data.num_workers = 0
+        cfg.data.pin_memory = False
+
+    datamodule: FusionDataModule = hydra.utils.instantiate(cfg.data)
+    model = hydra.utils.instantiate(cfg.model)
+    validate_datamodule_model_contract(datamodule, model)
+
+    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    state_dict = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
+    model.load_state_dict(state_dict, strict=True)
+
+    device = resolve_device(args.device)
+    model = model.to(device)
+    model.eval()
+
+    datamodule.prepare_data()
+    datamodule.setup(stage=args.split)
+
+    if args.split == "test":
+        loader = datamodule.test_dataloader()
+    elif args.split == "val":
+        loader = datamodule.val_dataloader()
+        if isinstance(loader, list) and len(loader) == 0:
+            raise ValueError("Validation split is empty (e.g. legacy_val_is_none=True).")
+    else:
+        raise ValueError(f"Unsupported split: {args.split}")
+
+    split_indices = datamodule.split_indices.get(args.split)
+    raw_gt = scio.loadmat(os.path.join(datamodule.hparams.data_dir, datamodule.hparams.label_file))[
+        "gt_counts"
+    ]
+    gt_total_raw = raw_gt[split_indices, 5]
+
+    preds_list: List[np.ndarray] = []
+    targets_list: List[np.ndarray] = []
+    for (wdm, vid), target in loader:
+        out = model((wdm.to(device), vid.to(device))).detach().cpu().numpy()
+        preds_list.append(out)
+        targets_list.append(target.numpy())
+
+    preds = np.concatenate(preds_list, axis=0)
+    targets = np.concatenate(targets_list, axis=0)
+
+    computed = compute_crowd_metrics(
+        preds=preds,
+        targets=targets,
+        gt_total_raw=gt_total_raw,
+        video_list=list(datamodule.hparams.video_list),
+        fusion_video_scheme=int(datamodule.hparams.fusion_video_scheme),
+    )
+
+    return {
+        "mode": "fusion",
+        "ckpt_path": str(args.ckpt),
+        "split_protocol": str(datamodule.hparams.split_protocol),
+        "split": args.split,
+        "fusion_video_scheme": int(datamodule.hparams.fusion_video_scheme),
+        "video_list": [int(x) for x in datamodule.hparams.video_list],
+        "seed": cfg.get("seed"),
+        **computed,
+    }
+
+
+@torch.no_grad()
+def evaluate_wifi_only_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
+    project_root = rootutils.find_root(indicator=".project-root")
+    data_dir = args.data_dir or str(project_root / "data" / "adca")
+
+    trainidx, testidx = load_split_indices(os.path.join(data_dir, args.index_file))
+    wifi_all = load_wifi_array(os.path.join(data_dir, args.wifi_file))
+    labels_all = load_labels_array(os.path.join(data_dir, args.label_file))
+    raw_gt = scio.loadmat(os.path.join(data_dir, args.label_file))["gt_counts"]
+
+    if args.split_protocol == "legacy_swap":
+        if args.split == "train":
+            split_idx = trainidx
+        elif args.split == "test":
+            split_idx = testidx
+        else:
+            raise ValueError("legacy_swap has no separate val split for wifi_only evaluation.")
+    else:
+        tr_idx, va_idx, te_idx = get_protocol_b_splits()
+        split_map = {"train": tr_idx, "val": va_idx, "test": te_idx}
+        split_idx = split_map[args.split]
+
+    dataset = FusionArrayDataset(wifi_all, None, labels_all, indices=split_idx)
+    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
+
+    device = resolve_device(args.device)
+    model = DetectionLeNet(output_size=5, use_attention=args.use_attention)
+    load_pretrained_state_dict(
+        model,
+        args.wifi_only_ckpt,
+        required_prefixes=("lenet.", "fc1.", "fc2.", "fc3."),
+    )
+    model = model.to(device)
+    model.eval()
+
+    preds_list: List[np.ndarray] = []
+    targets_list: List[np.ndarray] = []
+    for (wdm, _), target in loader:
+        out = model(wdm.to(device)).detach().cpu().numpy()
+        preds_list.append(out)
+        targets_list.append(target.numpy())
+
+    preds = np.concatenate(preds_list, axis=0)
+    targets = np.concatenate(targets_list, axis=0)
+
+    computed = compute_crowd_metrics(
+        preds=preds,
+        targets=targets,
+        gt_total_raw=raw_gt[split_idx, 5],
+        video_list=list(args.video_list),
+        fusion_video_scheme=int(args.fusion_video_scheme),
+    )
+
+    return {
+        "mode": "wifi_only",
+        "ckpt_path": str(args.wifi_only_ckpt),
+        "split_protocol": args.split_protocol,
+        "split": args.split,
+        "fusion_video_scheme": int(args.fusion_video_scheme),
+        "video_list": [int(x) for x in args.video_list],
+        "seed": None,
+        **computed,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Unified offline evaluation for fusion Lightning checkpoints and WiFi-only checkpoints."
+    )
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--ckpt", type=str, help="Path to Lightning fusion checkpoint (.ckpt)")
+    group.add_argument(
+        "--wifi-only-ckpt", type=str, help="Path to unimodal DetectionLeNet checkpoint (.pth)"
+    )
+
+    parser.add_argument("--config-name", type=str, default="train.yaml")
+    parser.add_argument("--experiment", type=str, default=None)
+    parser.add_argument(
+        "--override",
+        "-o",
+        action="append",
+        default=[],
+        help="Hydra override (repeatable), e.g. -o data.split_protocol=contiguous_guard",
+    )
+    parser.add_argument("--split", choices=["train", "val", "test"], default="test")
+    parser.add_argument(
+        "--split-protocol",
+        choices=["legacy_swap", "contiguous_guard"],
+        default="legacy_swap",
+    )
+    parser.add_argument("--data-dir", type=str, default=None)
+    parser.add_argument("--index-file", type=str, default="trainidx15rand.mat")
+    parser.add_argument(
+        "--wifi-file", type=str, default="des_maps_wifi_fz15_sigma2_bs1_sw60.mat"
+    )
+    parser.add_argument("--label-file", type=str, default="gt_counts.mat")
+    parser.add_argument("--fusion-video-scheme", type=int, default=3)
+    parser.add_argument("--video-list", type=int, nargs="+", default=[3, 5, 4, 2, 1])
+    parser.add_argument("--use-attention", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--output-json", type=str, required=True)
+    args = parser.parse_args()
+
+    if args.wifi_only_ckpt:
+        result = evaluate_wifi_only_ckpt(args)
+    else:
+        result = evaluate_fusion_ckpt(args)
+
+    out_path = Path(args.output_json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

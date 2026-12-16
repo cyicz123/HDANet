@@ -1,9 +1,12 @@
 _target_: src.data.fusion_datamodule.FusionDataModule
-data_dir: data/adca
+data_dir: ${paths.root_dir}/data/adca
 batch_size: 1140 # Needs to be divisible by the number of devices (e.g., if in a distributed setup)
 num_workers: 4
 pin_memory: False
 
+# Split protocol: "legacy_swap" (Protocol A) | "contiguous_guard" (Protocol B)
+split_protocol: "legacy_swap"
+legacy_val_is_none: True
 
 # 训练/测试索引文件
 index_file: "trainidx15rand.mat"
@@ -17,4 +20,4 @@ img_dir: "imgdata"
 fusion_video_scheme: 3  # 融合视频数量
 video_list: [3, 5, 4, 2, 1]  # 融合视频编号加载顺序列表
 video_type_no: 3  # 视频帧预处理方式（默认3）
-video_save_names: ["orig", "roi", "crop", "fg", "fgm"]  # 视频保存名称列表 
+video_save_names: ["orig", "roi", "crop", "fg", "fgm"]  # 视频保存名称列表
