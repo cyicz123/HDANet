@@ -1,0 +1,15 @@
+# @package _global_
+
+defaults:
+  - override /model: fusion_module_nowifi_encoder
+
+task_name: "fusion_nowifi_encoder"
+tags: ["fusion", "nowifi_encoder"]
+
+model:
+  optimizer:
+    lr: 1e-4
+
+logger:
+  tensorboard:
+    name: "fusion_nowifi_encoder"

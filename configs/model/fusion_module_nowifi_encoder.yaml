@@ -1,0 +1,23 @@
+_target_: src.models.fusion_module.FusionLitModule
+
+defaults:
+  - base
+  - _self_
+
+net:
+  _target_: src.models.components.fusion_net_nowifi.FusionNetNoWiFiEncoder
+  video_config:
+    pretrained_list:
+      - "${paths.root_dir}/data/adca/trained_models/video_resnet34_v1_sa.pth"
+      - "${paths.root_dir}/data/adca/trained_models/video_resnet34_v2_sa.pth"
+      - "${paths.root_dir}/data/adca/trained_models/video_resnet34_v3_sa.pth"
+      - "${paths.root_dir}/data/adca/trained_models/video_resnet34_v4_sa.pth"
+      - "${paths.root_dir}/data/adca/trained_models/video_resnet34_v5_sa.pth"
+    freeze: true
+    use_attention: true
+  fusion_config:
+    fusion_video_scheme: 3
+    video_indices: [3, 5, 4, 2, 1]
+    output_size: 5
+
+compile: false

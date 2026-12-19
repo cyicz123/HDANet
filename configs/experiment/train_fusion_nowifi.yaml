@@ -1,0 +1,11 @@
+# @package _global_
+
+defaults:
+  - override /model: fusion_module_nowifi
+
+task_name: "fusion_nowifi"
+tags: ["fusion", "nowifi"]
+
+logger:
+  tensorboard:
+    name: "fusion_nowifi"

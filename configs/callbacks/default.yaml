@@ -3,20 +3,24 @@ defaults:
   - early_stopping
   - model_summary
   - rich_progress_bar
+  - wdm_visualizer
   - _self_
 
 model_checkpoint:
   dirpath: ${paths.output_dir}/checkpoints
   filename: "epoch_{epoch:03d}"
-  monitor: "val/mae"
+  monitor: "val/loss"
   mode: "min"
   save_last: True
   auto_insert_metric_name: False
 
 early_stopping:
-  monitor: "val/mae"
+  monitor: "val/loss"
   patience: 100
   mode: "min"
 
 model_summary:
   max_depth: -1
+
+wdm_visualizer:
+  images_num: 3

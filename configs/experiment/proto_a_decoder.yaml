@@ -1,0 +1,34 @@
+# @package _global_
+
+defaults:
+  - override /model: fusion_module_decoder
+
+task_name: "proto_a_decoder"
+tags: ["proto_a", "decoder"]
+test: True
+
+data:
+  split_protocol: "legacy_swap"
+  legacy_val_is_none: True
+
+model:
+  optimizer:
+    lr: 0.001
+  scheduler: null
+
+trainer:
+  min_epochs: null
+  max_epochs: 500
+  limit_val_batches: 0
+  check_val_every_n_epoch: 1
+
+callbacks:
+  early_stopping: null
+  model_checkpoint:
+    monitor: null
+    save_top_k: 0
+    save_last: True
+
+logger:
+  tensorboard:
+    name: "proto_a_decoder"
