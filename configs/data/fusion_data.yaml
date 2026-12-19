@@ -3,6 +3,7 @@ data_dir: ${paths.root_dir}/data/adca
 batch_size: 1140 # Needs to be divisible by the number of devices (e.g., if in a distributed setup)
 num_workers: 4
 pin_memory: False
+shuffle_train: False
 
 # Split protocol: "legacy_swap" (Protocol A) | "contiguous_guard" (Protocol B)
 split_protocol: "legacy_swap"

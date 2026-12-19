@@ -7,19 +7,18 @@ defaults:
 net:
   _target_: src.models.components.fusion_net_nowifi.FusionNetMatchedNoWiFi
   wifi_config:
-    pretrained_path: "${paths.root_dir}/data/adca/trained_models/wifi-lenet-self_attention.pth"
+    pretrained_path: "${paths.root_dir}/data/adca/trained_models/wifi_lenet5_sa.pth"
     freeze: true
     use_attention: true
   video_config:
     pretrained_list:
-      - "${paths.root_dir}/data/adca/trained_models/video_resnet_v1_mae2.15.pth"
-      - "${paths.root_dir}/data/adca/trained_models/video_resnet_v2_mae0.96.pth"
-      - "${paths.root_dir}/data/adca/trained_models/video_resnet_v3_mae5.67.pth"
-      - "${paths.root_dir}/data/adca/trained_models/video_resnet_v4_mae1.87.pth"
-      - "${paths.root_dir}/data/adca/trained_models/video_resnet_v5_mae3.37.pth"
+      - "${paths.root_dir}/data/adca/trained_models/video_resnet34_v1_sa.pth"
+      - "${paths.root_dir}/data/adca/trained_models/video_resnet34_v2_sa.pth"
+      - "${paths.root_dir}/data/adca/trained_models/video_resnet34_v3_sa.pth"
+      - "${paths.root_dir}/data/adca/trained_models/video_resnet34_v4_sa.pth"
+      - "${paths.root_dir}/data/adca/trained_models/video_resnet34_v5_sa.pth"
     freeze: true
     use_attention: true
-    use_pretrained: true
   fusion_config:
     fusion_video_scheme: 3
     video_indices: [3, 5, 4, 2, 1]

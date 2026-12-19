@@ -93,6 +93,7 @@ def train_single_unimodal(
     device: torch.device,
     ckpt_path: Path,
     metadata: Dict[str, Any],
+    min_select_epoch: int = 20,
 ) -> Dict[str, Any]:
     train_loader = DataLoader(
         TensorDataset(torch.from_numpy(x_train).float(), torch.from_numpy(y_train).float()),
@@ -118,6 +119,7 @@ def train_single_unimodal(
     best_epoch = 0
     best_state: Optional[Dict[str, torch.Tensor]] = None
     best_val_metrics: Dict[str, Any] = {}
+    effective_min_select_epoch = min(max(1, int(min_select_epoch)), epochs)
 
     for epoch in range(1, epochs + 1):
         model.train()
@@ -131,7 +133,7 @@ def train_single_unimodal(
 
         # Select strictly on Protocol B val split (never touch test during training)
         val_metrics = evaluate_unimodal(model, val_loader, device)
-        if val_metrics["total_mae"] < best_val_mae:
+        if epoch >= effective_min_select_epoch and val_metrics["total_mae"] < best_val_mae:
             best_val_mae = val_metrics["total_mae"]
             best_epoch = epoch
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -150,6 +152,8 @@ def train_single_unimodal(
             "test": test_metrics,
         },
         "split_protocol": "contiguous_guard",
+        "min_select_epoch": int(min_select_epoch),
+        "effective_min_select_epoch": int(effective_min_select_epoch),
         **metadata,
     }
     torch.save(payload, ckpt_path)
@@ -157,6 +161,8 @@ def train_single_unimodal(
     return {
         "ckpt_path": str(ckpt_path),
         "best_epoch": best_epoch,
+        "min_select_epoch": int(min_select_epoch),
+        "effective_min_select_epoch": int(effective_min_select_epoch),
         "val_metrics": best_val_metrics,
         "test_metrics": test_metrics,
         **metadata,
@@ -186,9 +192,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=20)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--use-attention", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument(
-        "--use-pretrained-backbone", action=argparse.BooleanOptionalAction, default=True
-    )
+    parser.add_argument("--min-select-epoch", type=int, default=20)
     args = parser.parse_args()
 
     setup_seed(args.seed)
@@ -210,6 +214,7 @@ def main() -> None:
         "epochs": args.epochs,
         "seed": args.seed,
         "use_attention": args.use_attention,
+        "min_select_epoch": int(args.min_select_epoch),
         "artifacts": {},
     }
 
@@ -231,6 +236,7 @@ def main() -> None:
             device=device,
             ckpt_path=wifi_ckpt,
             metadata={"modality": "wifi", "lr": args.wifi_lr, "seed": args.seed},
+            min_select_epoch=args.min_select_epoch,
         )
         summary["artifacts"]["wifi"] = res
 
@@ -249,7 +255,6 @@ def main() -> None:
             lr = args.video_lr if args.video_lr is not None else DEFAULT_VIDEO_LR.get(cam_id, 8e-4)
             video_model = DetectionResNet34(
                 output_size=1,
-                use_pretrained=args.use_pretrained_backbone,
                 use_attention=args.use_attention,
             )
             video_ckpt = out_dir / f"video_resnet_v{cam_id}_proto_b.pth"
@@ -272,6 +277,7 @@ def main() -> None:
                     "lr": lr,
                     "seed": args.seed,
                 },
+                min_select_epoch=args.min_select_epoch,
             )
             summary["artifacts"]["video"][f"v{cam_id}"] = res
 

@@ -1,3 +1,5 @@
+import os
+import re
 import warnings
 from importlib.util import find_spec
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -58,6 +60,38 @@ def validate_datamodule_model_contract(datamodule: Any, model: Any) -> None:
         raise ValueError(
             f"Data/model contract mismatch: expected model.net.output_size == 5, got {output_size}"
         )
+
+    split_protocol = getattr(dm_hparams, "split_protocol", None)
+    if split_protocol == "contiguous_guard":
+        legacy_wifi_names = {"wifi_lenet5_sa.pth", "wifi-lenet-self_attention.pth"}
+        legacy_video_re = re.compile(r"^video_resnet(?:34)?_v\d+(?:_sa\.pth|_mae)")
+
+        wifi_path = getattr(net, "_wifi_pretrained_path", None)
+        wifi_proto = getattr(net, "_wifi_expected_split_protocol", None)
+        if wifi_path:
+            if wifi_proto != "contiguous_guard":
+                raise ValueError(
+                    "Protocol B leakage guard: WiFi pretrained config must declare "
+                    f"expected_split_protocol='contiguous_guard', got {wifi_proto!r}."
+                )
+            if os.path.basename(str(wifi_path)) in legacy_wifi_names:
+                raise ValueError(
+                    f"Protocol B leakage guard: refusing legacy Protocol A WiFi weight {wifi_path!r}."
+                )
+
+        video_paths = list(getattr(net, "_video_pretrained_list", None) or [])
+        video_proto = getattr(net, "_video_expected_split_protocol", None)
+        if video_paths:
+            if video_proto != "contiguous_guard":
+                raise ValueError(
+                    "Protocol B leakage guard: Video pretrained config must declare "
+                    f"expected_split_protocol='contiguous_guard', got {video_proto!r}."
+                )
+            for vp in video_paths:
+                if legacy_video_re.search(os.path.basename(str(vp))):
+                    raise ValueError(
+                        f"Protocol B leakage guard: refusing legacy Protocol A video weight {vp!r}."
+                    )
 
 
 def task_wrapper(task_func: Callable) -> Callable:

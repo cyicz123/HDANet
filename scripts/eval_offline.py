@@ -35,6 +35,34 @@ def resolve_device(device_arg: str) -> torch.device:
     return torch.device(device_arg)
 
 
+def _save_preds_npz(
+    npz_path: Optional[str],
+    preds: np.ndarray,
+    targets: np.ndarray,
+    gt_total_raw: np.ndarray,
+    indices: np.ndarray,
+    seen_cameras: Sequence[int],
+    unseen_zones: Sequence[str],
+) -> Optional[str]:
+    if not npz_path:
+        return None
+    out_path = Path(npz_path)
+    if out_path.suffix != ".npz":
+        out_path = out_path.with_name(out_path.name + ".npz")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    unseen_indices = np.asarray([int(z[1:]) - 1 for z in unseen_zones], dtype=np.int64)
+    np.savez(
+        out_path,
+        preds=np.asarray(preds, dtype=np.float64),
+        targets=np.asarray(targets, dtype=np.float64),
+        gt_total_raw=np.asarray(gt_total_raw, dtype=np.float64),
+        indices=np.asarray(indices, dtype=np.int64),
+        seen_cameras=np.asarray(list(seen_cameras), dtype=np.int64),
+        unseen_indices=unseen_indices,
+    )
+    return str(out_path)
+
+
 def compute_crowd_metrics(
     preds: np.ndarray,
     targets: np.ndarray,
@@ -42,7 +70,7 @@ def compute_crowd_metrics(
     video_list: Sequence[int],
     fusion_video_scheme: int,
 ) -> Dict[str, Any]:
-    """Compute canonical 5-zone, total, MAPE/Acc, seen, and unseen metrics with GT check."""
+    """Compute canonical 5-zone, total, MAPE/Acc, seen, unseen, sum_zone_mae, and cancel_ratio."""
     preds_f = np.asarray(preds, dtype=np.float64)
     targets_f = np.asarray(targets, dtype=np.float64)
     gt_total_f = np.asarray(gt_total_raw, dtype=np.float64)
@@ -86,6 +114,10 @@ def compute_crowd_metrics(
         metrics["unseen_mae"] = float(np.mean(np.abs(unseen_diff)))
     else:
         metrics["unseen_mae"] = 0.0
+
+    sum_zone_mae = float(sum(metrics[f"s{i + 1}_mae"] for i in range(5)))
+    metrics["sum_zone_mae"] = sum_zone_mae
+    metrics["cancel_ratio"] = float(1.0 - metrics["total_mae"] / max(sum_zone_mae, 1e-12))
 
     return {
         "metrics": metrics,
@@ -161,7 +193,17 @@ def evaluate_fusion_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
         fusion_video_scheme=int(datamodule.hparams.fusion_video_scheme),
     )
 
-    return {
+    saved_npz = _save_preds_npz(
+        npz_path=args.save_preds_npz,
+        preds=preds,
+        targets=targets,
+        gt_total_raw=gt_total_raw,
+        indices=split_indices,
+        seen_cameras=computed["seen_cameras"],
+        unseen_zones=computed["unseen_zones"],
+    )
+
+    result = {
         "mode": "fusion",
         "ckpt_path": str(args.ckpt),
         "split_protocol": str(datamodule.hparams.split_protocol),
@@ -171,6 +213,9 @@ def evaluate_fusion_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
         "seed": cfg.get("seed"),
         **computed,
     }
+    if saved_npz is not None:
+        result["preds_npz"] = saved_npz
+    return result
 
 
 @torch.no_grad()
@@ -200,10 +245,19 @@ def evaluate_wifi_only_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
 
     device = resolve_device(args.device)
     model = DetectionLeNet(output_size=5, use_attention=args.use_attention)
+    required_prefixes = (
+        ("conv1.", "conv2.", "tse.", "fc1.", "fc2.", "fc3.")
+        if args.use_attention
+        else ("conv1.", "conv2.", "fc1.", "fc2.", "fc3.")
+    )
+    expected_split_protocol = (
+        "contiguous_guard" if args.split_protocol == "contiguous_guard" else None
+    )
     load_pretrained_state_dict(
         model,
         args.wifi_only_ckpt,
-        required_prefixes=("lenet.", "fc1.", "fc2.", "fc3."),
+        required_prefixes=required_prefixes,
+        expected_split_protocol=expected_split_protocol,
     )
     model = model.to(device)
     model.eval()
@@ -217,16 +271,27 @@ def evaluate_wifi_only_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
 
     preds = np.concatenate(preds_list, axis=0)
     targets = np.concatenate(targets_list, axis=0)
+    gt_total_raw = raw_gt[split_idx, 5]
 
     computed = compute_crowd_metrics(
         preds=preds,
         targets=targets,
-        gt_total_raw=raw_gt[split_idx, 5],
+        gt_total_raw=gt_total_raw,
         video_list=list(args.video_list),
         fusion_video_scheme=int(args.fusion_video_scheme),
     )
 
-    return {
+    saved_npz = _save_preds_npz(
+        npz_path=args.save_preds_npz,
+        preds=preds,
+        targets=targets,
+        gt_total_raw=gt_total_raw,
+        indices=split_idx,
+        seen_cameras=computed["seen_cameras"],
+        unseen_zones=computed["unseen_zones"],
+    )
+
+    result = {
         "mode": "wifi_only",
         "ckpt_path": str(args.wifi_only_ckpt),
         "split_protocol": args.split_protocol,
@@ -236,6 +301,9 @@ def evaluate_wifi_only_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
         "seed": None,
         **computed,
     }
+    if saved_npz is not None:
+        result["preds_npz"] = saved_npz
+    return result
 
 
 def main() -> None:
@@ -275,6 +343,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--output-json", type=str, required=True)
+    parser.add_argument("--save-preds-npz", type=str, default=None)
     args = parser.parse_args()
 
     if args.wifi_only_ckpt:

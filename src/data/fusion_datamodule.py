@@ -293,6 +293,7 @@ class FusionDataModule(LightningDataModule):
         batch_size: int = 64,
         num_workers: int = 0,
         pin_memory: bool = False,
+        shuffle_train: bool = False,
     ) -> None:
         super().__init__()
         if split_protocol not in VALID_SPLIT_PROTOCOLS:
@@ -385,7 +386,7 @@ class FusionDataModule(LightningDataModule):
             batch_size=self.batch_size_per_device,
             num_workers=self.hparams.num_workers,
             pin_memory=self.hparams.pin_memory,
-            shuffle=True,
+            shuffle=bool(self.hparams.shuffle_train),
         )
 
     def val_dataloader(self) -> Union[DataLoader[Any], List[Any]]:

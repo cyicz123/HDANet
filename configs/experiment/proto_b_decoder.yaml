@@ -7,6 +7,20 @@ task_name: "proto_b_decoder"
 tags: ["proto_b", "decoder"]
 test: True
 
+model:
+  net:
+    wifi_config:
+      pretrained_path: "${paths.root_dir}/logs/pretrain_proto_b/wifi_lenet_sa_proto_b.pth"
+      expected_split_protocol: "contiguous_guard"
+    video_config:
+      pretrained_list:
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v1_proto_b.pth"
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v2_proto_b.pth"
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v3_proto_b.pth"
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v4_proto_b.pth"
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v5_proto_b.pth"
+      expected_split_protocol: "contiguous_guard"
+
 data:
   split_protocol: "contiguous_guard"
   legacy_val_is_none: False
@@ -18,14 +32,18 @@ trainer:
 
 callbacks:
   model_checkpoint:
+    _target_: src.callbacks.warmup_callbacks.WarmupModelCheckpoint
     monitor: "val/total_mae"
     mode: "min"
     save_top_k: 1
     save_last: True
+    min_epoch: 20
   early_stopping:
+    _target_: src.callbacks.warmup_callbacks.WarmupEarlyStopping
     monitor: "val/total_mae"
     patience: 100
     mode: "min"
+    min_epoch: 20
 
 logger:
   tensorboard:

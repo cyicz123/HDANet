@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -22,11 +22,13 @@ class _BaseFusionNet(nn.Module):
         video_config: Dict[str, Any],
         fusion_config: Dict[str, Any],
     ) -> None:
-        """Initialize shared fusion metadata, video backbones, and projection layers."""
+        """Initialize shared fusion metadata, video backbones, and per-camera projection layers."""
         self.fusion_video_scheme = int(fusion_config.get("fusion_video_scheme", 5))
         self.video_list = list(fusion_config.get("video_indices", [3, 5, 4, 2, 1]))
         self.output_size = int(fusion_config.get("output_size", 5))
 
+        self._video_expected_split_protocol = video_config.get("expected_split_protocol")
+        self._video_pretrained_list = list(video_config.get("pretrained_list") or [])
         self.resnet_models, self._freeze_video = load_video_backbones(
             video_config=video_config,
             fusion_video_scheme=self.fusion_video_scheme,
@@ -34,7 +36,9 @@ class _BaseFusionNet(nn.Module):
             log=self.log,
         )
 
-        self.fcvideo = nn.Linear(512, 700)
+        self.fcvideo_list = nn.ModuleList(
+            [nn.Linear(512, 700) for _ in range(self.fusion_video_scheme)]
+        )
         self.avgpool = nn.AdaptiveAvgPool1d(1)
 
     def _init_mlp_head(self, fc1_input_features: int) -> None:
@@ -56,20 +60,17 @@ class _BaseFusionNet(nn.Module):
         resnet = self.resnet_models[camera_slot]
 
         current_video_data = video_data[:, start_idx:end_idx, :, :]
-        video_feature = resnet.features(current_video_data)  # [B, 512, H', W']
-        video_feature = video_feature.flatten(2).transpose(1, 2)  # [B, H'*W', 512]
-        if resnet.use_attention:
-            video_feature = resnet.tse(video_feature)
-        return self.fcvideo(video_feature)
+        video_feature = resnet.extract_features(current_video_data)  # [B, 15, 512]
+        return self.fcvideo_list[camera_slot](video_feature)
 
     def _forward_per_camera_tsd(
         self, query_features: torch.Tensor, video_data: torch.Tensor
     ) -> torch.Tensor:
-        """Shared HDANet per-camera TransformerDecoder fusion and MLP readout."""
+        """Original HDANet per-camera TransformerDecoder fusion and MLP readout."""
         fusion_fs = query_features
         for i in range(self.fusion_video_scheme):
             video_feature = self._encode_camera_video(i, video_data)
-            decoded_feature = self.tsd(query_features, video_feature)
+            decoded_feature = self.tsd_list[i](query_features, video_feature)
             pooled_feature = self.avgpool(video_feature.transpose(1, 2)).transpose(1, 2)
             fusion_fs = torch.cat([fusion_fs, decoded_feature, pooled_feature], dim=1)
         return self._apply_mlp_head(fusion_fs.flatten(1))
@@ -95,7 +96,7 @@ class _BaseFusionNet(nn.Module):
 
 
 class FusionNet(_BaseFusionNet):
-    """多模态融合模型，融合WiFi和视频特征进行人数估计"""
+    """多模态融合模型，严格对齐原版 HDANet 每路相机独立 fcvideo + tsd 结构。"""
 
     def __init__(
         self,
@@ -104,11 +105,18 @@ class FusionNet(_BaseFusionNet):
         fusion_config: Dict[str, Any],
     ) -> None:
         super().__init__()
+        self._wifi_expected_split_protocol = wifi_config.get("expected_split_protocol")
+        self._wifi_pretrained_path = wifi_config.get("pretrained_path")
         self.lenet, self._freeze_wifi = load_wifi_backbone(wifi_config, log=self.log)
         self._init_fusion_common(video_config=video_config, fusion_config=fusion_config)
 
-        self.tsd = nn.TransformerDecoderLayer(
-            d_model=700, nhead=10, dim_feedforward=2048, batch_first=True
+        self.tsd_list = nn.ModuleList(
+            [
+                nn.TransformerDecoderLayer(
+                    d_model=700, nhead=10, dim_feedforward=2048, batch_first=True
+                )
+                for _ in range(self.fusion_video_scheme)
+            ]
         )
         fc1_input_features = (16 + self.fusion_video_scheme * 17) * 700
         self._init_mlp_head(fc1_input_features)
@@ -116,12 +124,12 @@ class FusionNet(_BaseFusionNet):
     def forward(self, x: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         """前向传播"""
         wifi_data, video_data = x
-        wifi_f = self.lenet.lenet(wifi_data)  # [B, 16, 700]
+        wifi_f = self.lenet.extract_features(wifi_data)  # [B, 16, 700]
         return self._forward_per_camera_tsd(wifi_f, video_data)
 
 
 class FusionNetDecoder(_BaseFusionNet):
-    """多模态融合模型，融合WiFi和视频特征进行人数估计，采用encoder-decoder架构"""
+    """多模态融合模型，融合WiFi和视频特征进行人数估计，采用encoder-decoder架构。"""
 
     def __init__(
         self,
@@ -130,6 +138,8 @@ class FusionNetDecoder(_BaseFusionNet):
         fusion_config: Dict[str, Any],
     ) -> None:
         super().__init__()
+        self._wifi_expected_split_protocol = wifi_config.get("expected_split_protocol")
+        self._wifi_pretrained_path = wifi_config.get("pretrained_path")
         self.lenet, self._freeze_wifi = load_wifi_backbone(wifi_config, log=self.log)
         self._init_fusion_common(video_config=video_config, fusion_config=fusion_config)
 
@@ -141,7 +151,7 @@ class FusionNetDecoder(_BaseFusionNet):
     def forward(self, x: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         """前向传播"""
         wifi_data, video_data = x
-        wifi_f = self.lenet.lenet(wifi_data)  # [B, 16, 700]
+        wifi_f = self.lenet.extract_features(wifi_data)  # [B, 16, 700]
         all_video_features = self._collect_all_video_tokens(video_data)
         decoded_features = self.tsd(wifi_f, all_video_features)
         return self._apply_mlp_head(decoded_features.flatten(1))
@@ -154,5 +164,5 @@ class FusionNetMatchedNoWiFi(FusionNet):
         """前向传播（完全忽略传入的wifi_data，仅以同shape全零张量通过冻结WiFi骨干）。"""
         wifi_data, video_data = x
         zero_wifi = torch.zeros_like(wifi_data)
-        wifi_f = self.lenet.lenet(zero_wifi)  # [B, 16, 700] constant query
+        wifi_f = self.lenet.extract_features(zero_wifi)  # [B, 16, 700] constant query
         return self._forward_per_camera_tsd(wifi_f, video_data)

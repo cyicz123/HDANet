@@ -1,4 +1,7 @@
+import io
 import os
+import pickle
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -7,8 +10,50 @@ from torch import nn
 from src.models.components.detection_lenet import DetectionLeNet
 from src.models.components.detection_resnet import DetectionResNet34
 
+PRETRAIN_HINT = "python scripts/pretrain_unimodal.py --output-dir logs/pretrain_proto_b"
 
-def unpack_checkpoint_state_dict(ckpt: Any, ckpt_path: str = "<in-memory>") -> Dict[str, torch.Tensor]:
+_ALLOWED_AUTHOR_CLASSES = frozenset(
+    {
+        ("__main__", "LeNet"),
+        ("__main__", "ResNet34"),
+        ("__main__", "BasicBlock"),
+    }
+)
+
+
+class _PickledAuthorModule(nn.Module):
+    """Minimal nn.Module shell used when unpickling trusted author full-model checkpoints."""
+
+
+class _AuthorCompatUnpickler(pickle.Unpickler):
+    """Class-remapping unpickler for trusted local/author checkpoints (not a security sandbox).
+
+    Maps only original author ``__main__`` model classes to ``_PickledAuthorModule`` without
+    mutating the global ``__main__`` namespace.
+    """
+
+    def find_class(self, module: str, name: str) -> Any:
+        if (module, name) in _ALLOWED_AUTHOR_CLASSES:
+            return _PickledAuthorModule
+        return super().find_class(module, name)
+
+
+class _AuthorCompatPickleModule:
+    Unpickler = _AuthorCompatUnpickler
+    UnpicklingError = pickle.UnpicklingError
+
+    @staticmethod
+    def load(file_obj: Any, **kwargs: Any) -> Any:
+        return _AuthorCompatUnpickler(file_obj, **kwargs).load()
+
+    @staticmethod
+    def loads(data: bytes, **kwargs: Any) -> Any:
+        return _AuthorCompatUnpickler(io.BytesIO(data), **kwargs).load()
+
+
+def unpack_checkpoint_state_dict(
+    ckpt: Any, ckpt_path: str = "<in-memory>"
+) -> Dict[str, torch.Tensor]:
     """Extract a state_dict from a raw checkpoint object."""
     if isinstance(ckpt, nn.Module):
         return ckpt.state_dict()
@@ -31,22 +76,31 @@ def load_pretrained_state_dict(
     ckpt_path: str,
     required_prefixes: Optional[Sequence[str]] = None,
     drop_keys: Sequence[str] = (),
+    expected_split_protocol: Optional[str] = None,
 ) -> Tuple[List[str], List[str]]:
-    """Load pretrained weights with strict path, shape, and required-prefix checks.
-
-    Args:
-        module: Target PyTorch module.
-        ckpt_path: Path to checkpoint file.
-        required_prefixes: Key prefixes that must exist in ``module`` and have zero missing keys.
-        drop_keys: Keys to exclude from the loaded state dict before applying.
-
-    Returns:
-        Tuple of ``(missing_keys, unexpected_keys)`` returned by ``load_state_dict``.
-    """
+    """Load pretrained weights with strict path, protocol, shape, and required-prefix checks."""
     if not ckpt_path or not os.path.exists(ckpt_path):
-        raise FileNotFoundError(f"Pretrained checkpoint not found: {ckpt_path}")
+        msg = f"Pretrained checkpoint not found: {ckpt_path}"
+        if expected_split_protocol == "contiguous_guard":
+            msg += f". Generate leak-free Protocol B weights first with: {PRETRAIN_HINT}"
+        raise FileNotFoundError(msg)
 
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(
+        ckpt_path,
+        map_location="cpu",
+        weights_only=False,
+        pickle_module=_AuthorCompatPickleModule,
+    )
+
+    if expected_split_protocol:
+        actual_protocol = ckpt.get("split_protocol") if isinstance(ckpt, dict) else None
+        if actual_protocol != expected_split_protocol:
+            raise RuntimeError(
+                f"Split protocol mismatch for pretrained checkpoint {ckpt_path}: "
+                f"expected split_protocol={expected_split_protocol!r}, got {actual_protocol!r} "
+                f"(checkpoint type={type(ckpt).__name__}). Refusing cross-protocol or legacy weights."
+            )
+
     raw_sd = unpack_checkpoint_state_dict(ckpt, ckpt_path=ckpt_path)
 
     drop_set = set(drop_keys)
@@ -101,16 +155,19 @@ def load_wifi_backbone(
     """Instantiate DetectionLeNet, load optional pretrained weights, and freeze if configured."""
     use_attention = bool(wifi_config.get("use_attention", True))
     output_size = int(wifi_config.get("output_size", 5))
+    expected_split_protocol = wifi_config.get("expected_split_protocol")
     lenet = DetectionLeNet(output_size=output_size, use_attention=use_attention)
 
     wifi_pretrained = wifi_config.get("pretrained_path")
     if wifi_pretrained:
         if log is not None:
             log.info(f"Loading pretrained WiFi backbone from: {wifi_pretrained}")
+        required_prefixes = ("conv1.", "conv2.", "tse.") if use_attention else ("conv1.", "conv2.")
         load_pretrained_state_dict(
             lenet,
             wifi_pretrained,
-            required_prefixes=("lenet.",),
+            required_prefixes=required_prefixes,
+            expected_split_protocol=expected_split_protocol,
         )
         if log is not None:
             log.info("WiFi pretrained weights loaded successfully.")
@@ -122,17 +179,26 @@ def load_wifi_backbone(
     return lenet, freeze
 
 
-def _resolve_video_ckpt_path(pretrained_list: Sequence[str], video_idx: int) -> str:
-    """Find the checkpoint path matching ``video_idx`` in ``pretrained_list``."""
+def _resolve_video_ckpt_path(
+    pretrained_list: Sequence[str],
+    video_idx: int,
+    expected_split_protocol: Optional[str] = None,
+) -> str:
+    """Find the checkpoint path matching ``video_idx`` with boundary-safe regex."""
+    pattern = re.compile(rf"resnet(?:34)?_v{video_idx}(?:[^0-9]|$)")
     for path in pretrained_list:
-        if f"resnet_v{video_idx}" in os.path.basename(path):
+        if pattern.search(os.path.basename(path)):
             return path
     for path in pretrained_list:
-        if f"resnet_v{video_idx}" in path:
+        if pattern.search(path):
             return path
-    raise FileNotFoundError(
-        f"No pretrained video checkpoint configured for camera index {video_idx} in {list(pretrained_list)}"
+    msg = (
+        f"No pretrained video checkpoint configured for camera index {video_idx} "
+        f"in {list(pretrained_list)}"
     )
+    if expected_split_protocol == "contiguous_guard":
+        msg += f". Generate leak-free Protocol B weights first with: {PRETRAIN_HINT}"
+    raise FileNotFoundError(msg)
 
 
 def load_video_backbones(
@@ -147,19 +213,23 @@ def load_video_backbones(
         raise ValueError("No pretrained video models provided.")
 
     use_attention = bool(video_config.get("use_attention", True))
-    use_pretrained = bool(video_config.get("use_pretrained", True))
     freeze = bool(video_config.get("freeze", True))
-    required_prefixes = ("features.", "tse.") if use_attention else ("features.",)
+    expected_split_protocol = video_config.get("expected_split_protocol")
+    base_prefixes = ("conv1.", "conv2.", "conv3.", "conv4.", "conv5.")
+    required_prefixes = (*base_prefixes, "tse5.") if use_attention else base_prefixes
 
     resnet_models = nn.ModuleList()
     for i in range(fusion_video_scheme):
         video_idx = int(video_list[i])
-        pretrained_path = _resolve_video_ckpt_path(pretrained_list, video_idx)
+        pretrained_path = _resolve_video_ckpt_path(
+            pretrained_list,
+            video_idx,
+            expected_split_protocol=expected_split_protocol,
+        )
 
         resnet = DetectionResNet34(
             output_size=1,
             use_attention=use_attention,
-            use_pretrained=use_pretrained,
         )
         if log is not None:
             log.info(f"Loading pretrained video model for video {video_idx} from: {pretrained_path}")
@@ -167,6 +237,7 @@ def load_video_backbones(
             resnet,
             pretrained_path,
             required_prefixes=required_prefixes,
+            expected_split_protocol=expected_split_protocol,
         )
         if log is not None:
             log.info(f"Video {video_idx} pretrained weights loaded successfully.")
