@@ -1,0 +1,72 @@
+_target_: src.models.hetero_bayes_module.HeteroBayesLitModule
+
+defaults:
+  - _self_
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 0.001
+  weight_decay: 0.0001
+
+scheduler:
+  _target_: torch.optim.lr_scheduler.SequentialLR
+  _partial_: true
+  schedulers:
+    - _target_: torch.optim.lr_scheduler.LinearLR
+      _partial_: true
+      start_factor: 0.1
+      end_factor: 1.0
+      total_iters: 5
+    - _target_: torch.optim.lr_scheduler.CosineAnnealingLR
+      _partial_: true
+      T_max: 295
+      eta_min: 1e-6
+  milestones: [5]
+
+net:
+  _target_: src.models.components.heteroscedastic_fusion.HeteroBayesFusionNet
+  wifi_config:
+    pretrained_path: "${paths.root_dir}/logs/pretrain_proto_b/wifi_lenet_sa_proto_b.pth"
+    freeze: true
+    use_attention: true
+    expected_split_protocol: "contiguous_guard"
+  video_config:
+    pretrained_list:
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v1_proto_b.pth"
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v2_proto_b.pth"
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v3_proto_b.pth"
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v4_proto_b.pth"
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v5_proto_b.pth"
+    freeze: true
+    use_attention: true
+    expected_split_protocol: "contiguous_guard"
+  fusion_config:
+    fusion_video_scheme: 3
+    video_indices: [3, 5, 4, 2, 1]
+    output_size: 5
+  use_quality_cues: true
+  use_alpha_calib: true
+  lambda_alpha: 10.0
+  alpha_min: 0.3
+  alpha_max: 3.0
+  log_var_min: -4.0
+  log_var_max: 6.0
+  hidden_dim: 64
+  wifi_proj_dim: 128
+  video_norm_mode: "none"
+
+beta_nll: 0.5
+lambda_fused: 1.0
+lambda_vis_nll: 1.0
+lambda_wifi_nll: 1.0
+lambda_fused_nll: 0.5
+corrupt_prob: 0.4
+wifi_corrupt_prob: 0.25
+val_corrupt_prob: 0.5
+val_wifi_corrupt_prob: 0.25
+val_corrupt_seed: 20261221
+video_norm_mode: "none"
+fit_cue_stats_on_start: true
+cue_stats_max_batches: null
+compile: false
