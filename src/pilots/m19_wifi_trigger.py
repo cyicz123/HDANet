@@ -337,38 +337,128 @@ def load_gt_counts(
 # ---------------------------------------------------------------------------
 # Prediction NPZ / directory loaders with explicit zone ordering
 # ---------------------------------------------------------------------------
-def _extract_zone_order_meta(npz: np.lib.npyio.NpzFile) -> Optional[List[int]]:
-    for key in ("zone_order", "camera_order", "cameras", "seen_cameras", "video_list", "col_order"):
+# Explicit column-order metadata keys honored for both 5-column and 3-column arrays.
+# Note: 'seen_cameras' and 'video_list' are NOT treated as 5-column output ordering
+# because standard eval_offline.py exports 5-column preds in canonical [S1..S5] order
+# alongside seen_cameras=[3, 5, 4].
+EXPLICIT_COL_ORDER_KEYS: Tuple[str, ...] = (
+    "zone_order",
+    "col_order",
+    "column_order",
+    "columns",
+    "camera_order",
+)
+FALLBACK_3COL_ORDER_KEYS: Tuple[str, ...] = ("seen_cameras", "cameras", "video_list")
+CANONICAL_5_ZONE_ORDER: Tuple[int, ...] = (1, 2, 3, 4, 5)
+
+
+def _extract_col_order_meta(
+    npz: np.lib.npyio.NpzFile,
+    allow_fallback_3col: bool = False,
+) -> Tuple[Optional[List[int]], Optional[str]]:
+    for key in EXPLICIT_COL_ORDER_KEYS:
         if key in npz.files:
             vals = [int(x) for x in np.asarray(npz[key]).reshape(-1).tolist()]
-            return vals
-    return None
+            return vals, key
+    if allow_fallback_3col:
+        for key in FALLBACK_3COL_ORDER_KEYS:
+            if key in npz.files:
+                vals = [int(x) for x in np.asarray(npz[key]).reshape(-1).tolist()]
+                return vals, key
+    return None, None
+
+
+def _parse_zone_order_arg(zone_order: Optional[Union[str, Sequence[int]]]) -> Optional[List[int]]:
+    if zone_order is None:
+        return None
+    if isinstance(zone_order, str):
+        parts = [p.strip() for p in zone_order.split(",") if p.strip() != ""]
+        if not parts:
+            raise ValueError(f"Empty zone_order string: {zone_order!r}")
+        return [int(p) for p in parts]
+    return [int(x) for x in zone_order]
+
+
+def _align_5_cols(
+    preds: np.ndarray,
+    explicit_col_order: Optional[Sequence[int]],
+    source_label: str,
+) -> Tuple[np.ndarray, List[int]]:
+    """Reorder ``(N, 5)`` predictions into canonical ``[S1, S2, S3, S4, S5]`` order."""
+    arr = np.asarray(preds, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != 5:
+        raise ValueError(f"Expected 5-column predictions in {source_label}, got shape {arr.shape}.")
+    if explicit_col_order is None:
+        return np.ascontiguousarray(arr), list(CANONICAL_5_ZONE_ORDER)
+
+    order = [int(x) for x in explicit_col_order]
+    if len(order) != 5 or sorted(order) != list(CANONICAL_5_ZONE_ORDER):
+        raise ValueError(
+            f"Unsupported 5-column zone_order metadata {order} in {source_label}; "
+            f"expected a permutation of [1, 2, 3, 4, 5]."
+        )
+    perm = [order.index(z) for z in CANONICAL_5_ZONE_ORDER]
+    return np.ascontiguousarray(arr[:, perm]), list(CANONICAL_5_ZONE_ORDER)
 
 
 def _align_visible_3_cols(
     preds: np.ndarray,
     zone_order_meta: Optional[Sequence[int]],
     source_label: str,
+    meta_is_explicit: bool = True,
+    default_order: Optional[Sequence[int]] = None,
 ) -> Tuple[np.ndarray, List[int]]:
-    """Map ``(N, 5)`` or ``(N, 3)`` predictions to canonical ``(N, 3)`` ordered ``[S3, S4, S5]``."""
+    """Map ``(N, 5)`` or ``(N, 3)`` predictions to canonical ``(N, 3)`` ordered ``[S3, S4, S5]``.
+
+    - For 5-column arrays: honor explicit column-order metadata (e.g. ``zone_order=[3, 5, 4, 2, 1]``)
+      by first reordering into canonical ``[S1, S2, S3, S4, S5]``, then selecting ``[S3, S4, S5]``.
+      When no explicit column-order metadata is present, assume canonical ``[1, 2, 3, 4, 5]``.
+    - For 3-column arrays: honor explicit/fallback metadata (e.g. ``zone_order=[3, 5, 4]``), or
+      default to ``[3, 4, 5]`` (``[S3, S4, S5]``) when absent.
+    """
     arr = np.asarray(preds, dtype=np.float64)
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D predictions in {source_label}, got shape {arr.shape}.")
 
     if arr.shape[1] == 5:
-        return np.ascontiguousarray(arr[:, list(VISIBLE_ZONE_INDICES)]), list(VISIBLE_ZONE_ORDER)
+        order_5 = list(zone_order_meta) if zone_order_meta is not None else None
+        if order_5 is None and default_order is not None and len(default_order) == 5:
+            order_5 = list(default_order)
+        if order_5 is not None and not meta_is_explicit and len(order_5) != 5:
+            order_5 = None
+        aligned_5, _ = _align_5_cols(arr, order_5, source_label)
+        return np.ascontiguousarray(aligned_5[:, list(VISIBLE_ZONE_INDICES)]), list(VISIBLE_ZONE_ORDER)
 
     if arr.shape[1] == 3:
+        order_3: Optional[List[int]] = None
         if zone_order_meta is not None:
-            order = [int(x) for x in zone_order_meta]
-            if len(order) > 3:
-                order = order[:3]
-            if sorted(order) != [3, 4, 5]:
+            raw_order = [int(x) for x in zone_order_meta]
+            if meta_is_explicit:
+                if len(raw_order) != 3 or sorted(raw_order) != list(VISIBLE_ZONE_ORDER):
+                    raise ValueError(
+                        f"Unsupported 3-column zone_order metadata {raw_order} in {source_label}; "
+                        f"expected a permutation of [3, 4, 5]."
+                    )
+                order_3 = raw_order
+            else:
+                cand = raw_order[:3] if len(raw_order) > 3 else raw_order
+                if len(cand) != 3 or sorted(cand) != list(VISIBLE_ZONE_ORDER):
+                    raise ValueError(
+                        f"Unsupported 3-column camera/zone order metadata {raw_order} in {source_label}; "
+                        f"expected a permutation of [3, 4, 5]."
+                    )
+                order_3 = cand
+        elif default_order is not None:
+            cand = [int(x) for x in default_order]
+            if len(cand) != 3 or sorted(cand) != list(VISIBLE_ZONE_ORDER):
                 raise ValueError(
-                    f"Unsupported 3-column camera/zone order metadata {order} in {source_label}; "
+                    f"Unsupported default 3-column zone_order {cand} for {source_label}; "
                     f"expected a permutation of [3, 4, 5]."
                 )
-            perm = [order.index(z) for z in VISIBLE_ZONE_ORDER]
+            order_3 = cand
+
+        if order_3 is not None:
+            perm = [order_3.index(z) for z in VISIBLE_ZONE_ORDER]
             return np.ascontiguousarray(arr[:, perm]), list(VISIBLE_ZONE_ORDER)
         return np.ascontiguousarray(arr), list(VISIBLE_ZONE_ORDER)
 
@@ -383,26 +473,87 @@ def _place_split_array(
     indices: Optional[np.ndarray],
     default_indices: np.ndarray,
     label: str,
+    allowed_indices: Optional[np.ndarray] = None,
 ) -> None:
+    """Place ``values`` into ``full`` while strictly enforcing split isolation.
+
+    When ``allowed_indices`` is provided (i.e. loading a ``val``- or ``test``-labeled
+    source):
+    - Without ``indices``: a full-length ``len(full)`` array writes ONLY
+      ``values[allowed_indices]`` into ``full[allowed_indices]``; a split-length
+      array writes into ``allowed_indices``.
+    - With ``indices``: indices that form a full-timeline bijection ``0..len(full)-1``
+      copy ONLY ``allowed_indices``; otherwise any index outside ``allowed_indices``
+      raises ``ValueError`` (cross-split contamination).
+    """
+    target_idx = (
+        np.asarray(allowed_indices, dtype=np.int64)
+        if allowed_indices is not None
+        else np.asarray(default_indices, dtype=np.int64)
+    )
+    allowed_set = set(target_idx.tolist()) if allowed_indices is not None else None
+
     if indices is None:
         if len(values) == len(full):
-            full[:] = values
+            if allowed_indices is not None:
+                full[target_idx] = values[target_idx]
+            else:
+                full[:] = values
             return
-        if len(values) == len(default_indices):
-            full[default_indices] = values
+        if len(values) == len(target_idx):
+            full[target_idx] = values
             return
         raise ValueError(
             f"Cannot align {label} of length {len(values)} without explicit indices "
-            f"(expected {len(default_indices)} or {len(full)})."
+            f"(expected {len(target_idx)} or {len(full)})."
         )
+
     idx = np.asarray(indices, dtype=np.int64).reshape(-1)
     if len(idx) != len(values):
         raise ValueError(f"Index length {len(idx)} != values length {len(values)} for {label}.")
     if np.any(idx < 0) or np.any(idx >= len(full)):
         raise ValueError(f"Out-of-range indices in {label}: min={idx.min()}, max={idx.max()}.")
-    if len(set(idx.tolist())) != len(idx):
+    idx_set = set(idx.tolist())
+    if len(idx_set) != len(idx):
         raise ValueError(f"Duplicate indices found in {label}.")
+
+    if allowed_set is not None and not idx_set.issubset(allowed_set):
+        if len(idx) == len(full) and idx_set == set(range(len(full))):
+            tmp = np.empty_like(full)
+            tmp[idx] = values
+            full[target_idx] = tmp[target_idx]
+            return
+        bad_sample = sorted(idx_set - allowed_set)[:5]
+        raise ValueError(
+            f"Cross-split index contamination detected in {label}: "
+            f"found {len(idx_set - allowed_set)} indices outside allowed split (sample: {bad_sample})."
+        )
     full[idx] = values
+
+
+def _resolve_video_meta_for_array(
+    npz: np.lib.npyio.NpzFile,
+    ncols: int,
+    override_order: Optional[Sequence[int]],
+    source_label: str,
+) -> Tuple[Optional[List[int]], bool, str]:
+    allow_fb = ncols == 3
+    meta_order, meta_key = _extract_col_order_meta(npz, allow_fallback_3col=allow_fb)
+    is_explicit = meta_key in EXPLICIT_COL_ORDER_KEYS if meta_key is not None else False
+
+    if override_order is not None:
+        ov = [int(x) for x in override_order]
+        if meta_order is not None and is_explicit and ov != meta_order:
+            raise ValueError(
+                f"Conflicting zone_order for {source_label}: CLI override {ov} != "
+                f"file metadata {meta_key}={meta_order}."
+            )
+        return ov, True, f"cli_{ov}"
+    if meta_order is not None:
+        return meta_order, is_explicit, f"meta_{meta_key}_{meta_order}"
+    if ncols == 5:
+        return None, False, "default_1_2_3_4_5"
+    return None, False, "default_3_4_5"
 
 
 def _load_single_npz_into_full(
@@ -411,48 +562,106 @@ def _load_single_npz_into_full(
     va_idx: np.ndarray,
     te_idx: np.ndarray,
     default_split: Optional[str] = None,
+    override_zone_order: Optional[Sequence[int]] = None,
 ) -> Tuple[List[int], str]:
     with np.load(npz_path, allow_pickle=False) as npz:
-        meta_order = _extract_zone_order_meta(npz)
         has_split_keys = "val_preds" in npz.files or "test_preds" in npz.files
         if has_split_keys:
-            if "val_preds" not in npz.files or "test_preds" not in npz.files:
-                raise ValueError(
-                    f"{npz_path} must contain both 'val_preds' and 'test_preds' when using split keys."
+            if default_split == "val":
+                if "val_preds" not in npz.files:
+                    raise ValueError(f"{npz_path} is val-labeled but missing 'val_preds'.")
+                raw_va = np.asarray(npz["val_preds"])
+                if raw_va.ndim != 2:
+                    raise ValueError(f"Expected 2D val_preds in {npz_path}, got shape {raw_va.shape}.")
+                order_meta, is_exp, order_desc = _resolve_video_meta_for_array(
+                    npz, raw_va.shape[1], override_zone_order, f"{npz_path}:val_preds"
                 )
-            val_arr, resolved_order = _align_visible_3_cols(
-                npz["val_preds"], meta_order, f"{npz_path}:val_preds"
-            )
-            test_arr, _ = _align_visible_3_cols(
-                npz["test_preds"], meta_order, f"{npz_path}:test_preds"
-            )
-            v_idx = npz["val_indices"] if "val_indices" in npz.files else None
-            t_idx = npz["test_indices"] if "test_indices" in npz.files else None
-            _place_split_array(full_3, val_arr, v_idx, va_idx, f"{npz_path}:val_preds")
-            _place_split_array(full_3, test_arr, t_idx, te_idx, f"{npz_path}:test_preds")
-            source_desc = "single_npz_val_test"
+                val_arr, resolved_order = _align_visible_3_cols(
+                    raw_va, order_meta, f"{npz_path}:val_preds", meta_is_explicit=is_exp
+                )
+                v_idx = npz["val_indices"] if "val_indices" in npz.files else None
+                _place_split_array(
+                    full_3, val_arr, v_idx, va_idx, f"{npz_path}:val_preds", allowed_indices=va_idx
+                )
+                source_desc = f"single_npz_val_only_{order_desc}"
+            elif default_split == "test":
+                if "test_preds" not in npz.files:
+                    raise ValueError(f"{npz_path} is test-labeled but missing 'test_preds'.")
+                raw_te = np.asarray(npz["test_preds"])
+                if raw_te.ndim != 2:
+                    raise ValueError(f"Expected 2D test_preds in {npz_path}, got shape {raw_te.shape}.")
+                order_meta, is_exp, order_desc = _resolve_video_meta_for_array(
+                    npz, raw_te.shape[1], override_zone_order, f"{npz_path}:test_preds"
+                )
+                test_arr, resolved_order = _align_visible_3_cols(
+                    raw_te, order_meta, f"{npz_path}:test_preds", meta_is_explicit=is_exp
+                )
+                t_idx = npz["test_indices"] if "test_indices" in npz.files else None
+                _place_split_array(
+                    full_3, test_arr, t_idx, te_idx, f"{npz_path}:test_preds", allowed_indices=te_idx
+                )
+                source_desc = f"single_npz_test_only_{order_desc}"
+            else:
+                if "val_preds" not in npz.files or "test_preds" not in npz.files:
+                    raise ValueError(
+                        f"{npz_path} must contain both 'val_preds' and 'test_preds' when using split keys."
+                    )
+                raw_va = np.asarray(npz["val_preds"])
+                raw_te = np.asarray(npz["test_preds"])
+                if raw_va.ndim != 2 or raw_te.ndim != 2:
+                    raise ValueError(
+                        f"Expected 2D val_preds/test_preds in {npz_path}, got {raw_va.shape}, {raw_te.shape}."
+                    )
+                order_meta_v, is_exp_v, order_desc = _resolve_video_meta_for_array(
+                    npz, raw_va.shape[1], override_zone_order, f"{npz_path}:val_preds"
+                )
+                order_meta_t, is_exp_t, _ = _resolve_video_meta_for_array(
+                    npz, raw_te.shape[1], override_zone_order, f"{npz_path}:test_preds"
+                )
+                val_arr, resolved_order = _align_visible_3_cols(
+                    raw_va, order_meta_v, f"{npz_path}:val_preds", meta_is_explicit=is_exp_v
+                )
+                test_arr, _ = _align_visible_3_cols(
+                    raw_te, order_meta_t, f"{npz_path}:test_preds", meta_is_explicit=is_exp_t
+                )
+                v_idx = npz["val_indices"] if "val_indices" in npz.files else None
+                t_idx = npz["test_indices"] if "test_indices" in npz.files else None
+                _place_split_array(
+                    full_3, val_arr, v_idx, va_idx, f"{npz_path}:val_preds", allowed_indices=va_idx
+                )
+                _place_split_array(
+                    full_3, test_arr, t_idx, te_idx, f"{npz_path}:test_preds", allowed_indices=te_idx
+                )
+                source_desc = f"single_npz_val_test_{order_desc}"
         elif "preds" in npz.files:
+            raw_p = np.asarray(npz["preds"])
+            if raw_p.ndim != 2:
+                raise ValueError(f"Expected 2D preds in {npz_path}, got shape {raw_p.shape}.")
+            order_meta, is_exp, order_desc = _resolve_video_meta_for_array(
+                npz, raw_p.shape[1], override_zone_order, f"{npz_path}:preds"
+            )
             preds_arr, resolved_order = _align_visible_3_cols(
-                npz["preds"], meta_order, f"{npz_path}:preds"
+                raw_p, order_meta, f"{npz_path}:preds", meta_is_explicit=is_exp
             )
             idx = npz["indices"] if "indices" in npz.files else None
             if default_split == "val":
                 default_idx = va_idx
+                allowed_idx: Optional[np.ndarray] = va_idx
             elif default_split == "test":
                 default_idx = te_idx
+                allowed_idx = te_idx
             else:
                 default_idx = np.arange(len(full_3), dtype=np.int64)
-            _place_split_array(full_3, preds_arr, idx, default_idx, f"{npz_path}:preds")
-            source_desc = "single_npz_preds"
+                allowed_idx = None
+            _place_split_array(
+                full_3, preds_arr, idx, default_idx, f"{npz_path}:preds", allowed_indices=allowed_idx
+            )
+            source_desc = f"single_npz_preds_{order_desc}"
         else:
             raise ValueError(
                 f"{npz_path} does not contain 'preds' or ('val_preds', 'test_preds'). "
                 f"Found keys: {npz.files}."
             )
-    if meta_order is None:
-        source_desc += "_default_s3_s4_s5"
-    else:
-        source_desc += f"_meta_{list(meta_order)}"
     return resolved_order, source_desc
 
 
@@ -491,25 +700,37 @@ def _load_per_camera_npz_into_full(
 
     with np.load(npz_path, allow_pickle=False) as npz:
         if "val_preds" in npz.files or "test_preds" in npz.files:
-            if "val_preds" in npz.files:
+            if default_split in (None, "val") and "val_preds" in npz.files:
                 v = _squeeze_1d(npz["val_preds"], f"{npz_path}:val_preds")
                 vi = npz["val_indices"] if "val_indices" in npz.files else None
-                _place_split_array(col_vec, v, vi, va_idx, f"{npz_path}:val_preds")
-            if "test_preds" in npz.files:
+                _place_split_array(
+                    col_vec, v, vi, va_idx, f"{npz_path}:val_preds", allowed_indices=va_idx
+                )
+            elif default_split == "val":
+                raise ValueError(f"Per-camera val file {npz_path} is missing 'val_preds'.")
+            if default_split in (None, "test") and "test_preds" in npz.files:
                 t = _squeeze_1d(npz["test_preds"], f"{npz_path}:test_preds")
                 ti = npz["test_indices"] if "test_indices" in npz.files else None
-                _place_split_array(col_vec, t, ti, te_idx, f"{npz_path}:test_preds")
+                _place_split_array(
+                    col_vec, t, ti, te_idx, f"{npz_path}:test_preds", allowed_indices=te_idx
+                )
+            elif default_split == "test":
+                raise ValueError(f"Per-camera test file {npz_path} is missing 'test_preds'.")
         elif "preds" in npz.files:
             p = _squeeze_1d(npz["preds"], f"{npz_path}:preds")
             pi = npz["indices"] if "indices" in npz.files else None
-            default_idx = (
-                va_idx
-                if default_split == "val"
-                else te_idx
-                if default_split == "test"
-                else np.arange(len(col_vec), dtype=np.int64)
+            if default_split == "val":
+                default_idx = va_idx
+                allowed_idx: Optional[np.ndarray] = va_idx
+            elif default_split == "test":
+                default_idx = te_idx
+                allowed_idx = te_idx
+            else:
+                default_idx = np.arange(len(col_vec), dtype=np.int64)
+                allowed_idx = None
+            _place_split_array(
+                col_vec, p, pi, default_idx, f"{npz_path}:preds", allowed_indices=allowed_idx
             )
-            _place_split_array(col_vec, p, pi, default_idx, f"{npz_path}:preds")
         else:
             raise ValueError(
                 f"Per-camera file {npz_path} must contain 'preds' or 'val_preds'/'test_preds'. "
@@ -522,15 +743,17 @@ def load_video_preds(
     expected_timesteps: int = TOTAL_TIMESTEPS,
     va_idx: Optional[np.ndarray] = None,
     te_idx: Optional[np.ndarray] = None,
+    zone_order: Optional[Union[str, Sequence[int]]] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Load Protocol B unimodal V3/V4/V5 predictions into ``(2280, 3)`` ordered ``[S3, S4, S5]``.
 
-    Supports:
-    - Single ``.npz`` with ``val_preds``/``test_preds`` (with optional ``val_indices``/``test_indices``)
-      or ``preds`` (with optional ``indices``), shaped ``(N, 3)`` or ``(N, 5)``.
-    - Directory with ``val.npz``/``test.npz`` (or uniquely matching ``*val*.npz``/``*test*.npz``).
-    - Directory with per-camera ``cam{3,4,5}*.npz`` / ``v{3,4,5}*.npz`` / ``video{3,4,5}*.npz`` /
-      ``s{3,4,5}*.npz`` files (combined or per-split).
+    Column order conventions:
+    - 5-column inputs: honor explicit column-order metadata (``zone_order``, ``col_order``,
+      ``column_order``, ``columns``, ``camera_order``) before selecting ``[S3, S4, S5]``;
+      when absent, assume canonical ``[1, 2, 3, 4, 5]`` (``[S1..S5]``).
+    - 3-column inputs: honor explicit metadata or fallback ``seen_cameras``/``cameras``/
+      ``video_list``; when absent, default to ``[3, 4, 5]`` (``[S3, S4, S5]``).
+    - Split-labeled files/keys (``val``/``test``) are strictly isolated to ``va_idx``/``te_idx``.
     """
     p = Path(path)
     if not p.exists():
@@ -541,15 +764,19 @@ def load_video_preds(
         va_idx = default_va if va_idx is None else np.asarray(va_idx, dtype=np.int64)
         te_idx = default_te if te_idx is None else np.asarray(te_idx, dtype=np.int64)
 
+    override_order = _parse_zone_order_arg(zone_order)
     full_3 = np.full((expected_timesteps, 3), np.nan, dtype=np.float64)
     meta: Dict[str, Any] = {
         "input_path": str(p),
         "resolved_zone_order": list(VISIBLE_ZONE_ORDER),
         "video_list_default": list(VIDEO_LIST_DEFAULT),
+        "override_zone_order": override_order,
     }
 
     if p.is_file():
-        order, desc = _load_single_npz_into_full(p, full_3, va_idx, te_idx)
+        order, desc = _load_single_npz_into_full(
+            p, full_3, va_idx, te_idx, override_zone_order=override_order
+        )
         meta["resolved_zone_order"] = order
         meta["resolution_mode"] = desc
     else:
@@ -560,8 +787,12 @@ def load_video_preds(
         val_file = p / "val.npz"
         test_file = p / "test.npz"
         if val_file.is_file() and test_file.is_file():
-            order_v, desc_v = _load_single_npz_into_full(val_file, full_3, va_idx, te_idx, "val")
-            order_t, desc_t = _load_single_npz_into_full(test_file, full_3, va_idx, te_idx, "test")
+            order_v, desc_v = _load_single_npz_into_full(
+                val_file, full_3, va_idx, te_idx, "val", override_zone_order=override_order
+            )
+            order_t, desc_t = _load_single_npz_into_full(
+                test_file, full_3, va_idx, te_idx, "test", override_zone_order=override_order
+            )
             if order_v != order_t:
                 raise ValueError(f"Zone order mismatch between val.npz ({order_v}) and test.npz ({order_t}).")
             meta["resolved_zone_order"] = order_v
@@ -602,10 +833,10 @@ def load_video_preds(
                 test_matches = [f for f in npz_files if _match_split_name(f.name) == "test"]
                 if len(val_matches) == 1 and len(test_matches) == 1:
                     order_v, desc_v = _load_single_npz_into_full(
-                        val_matches[0], full_3, va_idx, te_idx, "val"
+                        val_matches[0], full_3, va_idx, te_idx, "val", override_zone_order=override_order
                     )
                     order_t, desc_t = _load_single_npz_into_full(
-                        test_matches[0], full_3, va_idx, te_idx, "test"
+                        test_matches[0], full_3, va_idx, te_idx, "test", override_zone_order=override_order
                     )
                     if order_v != order_t:
                         raise ValueError(
@@ -636,7 +867,11 @@ def load_b0_preds(
     va_idx: Optional[np.ndarray] = None,
     te_idx: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Load Protocol B B0 WiFi-only ``(2280, 5)`` predictions from a single ``.npz`` or directory."""
+    """Load Protocol B B0 WiFi-only ``(2280, 5)`` predictions in canonical ``[S1..S5]`` order.
+
+    Honors explicit 5-column order metadata (``zone_order``, ``col_order``, ``column_order``,
+    ``columns``, ``camera_order``) when present and strictly isolates ``val``/``test`` writes.
+    """
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"B0 predictions path not found: {p}")
@@ -648,36 +883,60 @@ def load_b0_preds(
 
     full_5 = np.full((expected_timesteps, 5), np.nan, dtype=np.float64)
 
-    def _check_5(arr: np.ndarray, label: str) -> np.ndarray:
-        a = np.asarray(arr, dtype=np.float64)
-        if a.ndim != 2 or a.shape[1] != 5:
-            raise ValueError(f"Expected B0 predictions shaped (N, 5) in {label}, got {a.shape}.")
-        return a
+    def _align_b0(npz: np.lib.npyio.NpzFile, arr: np.ndarray, label: str) -> np.ndarray:
+        meta_order, _ = _extract_col_order_meta(npz, allow_fallback_3col=False)
+        aligned, _ = _align_5_cols(arr, meta_order, label)
+        return aligned
 
     def _load_one(npz_path: Path, default_split: Optional[str] = None) -> None:
         with np.load(npz_path, allow_pickle=False) as npz:
             if "val_preds" in npz.files or "test_preds" in npz.files:
-                if "val_preds" not in npz.files or "test_preds" not in npz.files:
-                    raise ValueError(
-                        f"{npz_path} must contain both 'val_preds' and 'test_preds' when using split keys."
+                if default_split == "val":
+                    if "val_preds" not in npz.files:
+                        raise ValueError(f"{npz_path} is val-labeled but missing 'val_preds'.")
+                    va = _align_b0(npz, npz["val_preds"], f"{npz_path}:val_preds")
+                    vi = npz["val_indices"] if "val_indices" in npz.files else None
+                    _place_split_array(
+                        full_5, va, vi, va_idx, f"{npz_path}:val_preds", allowed_indices=va_idx
                     )
-                va = _check_5(npz["val_preds"], f"{npz_path}:val_preds")
-                te = _check_5(npz["test_preds"], f"{npz_path}:test_preds")
-                vi = npz["val_indices"] if "val_indices" in npz.files else None
-                ti = npz["test_indices"] if "test_indices" in npz.files else None
-                _place_split_array(full_5, va, vi, va_idx, f"{npz_path}:val_preds")
-                _place_split_array(full_5, te, ti, te_idx, f"{npz_path}:test_preds")
+                elif default_split == "test":
+                    if "test_preds" not in npz.files:
+                        raise ValueError(f"{npz_path} is test-labeled but missing 'test_preds'.")
+                    te = _align_b0(npz, npz["test_preds"], f"{npz_path}:test_preds")
+                    ti = npz["test_indices"] if "test_indices" in npz.files else None
+                    _place_split_array(
+                        full_5, te, ti, te_idx, f"{npz_path}:test_preds", allowed_indices=te_idx
+                    )
+                else:
+                    if "val_preds" not in npz.files or "test_preds" not in npz.files:
+                        raise ValueError(
+                            f"{npz_path} must contain both 'val_preds' and 'test_preds' when using split keys."
+                        )
+                    va = _align_b0(npz, npz["val_preds"], f"{npz_path}:val_preds")
+                    te = _align_b0(npz, npz["test_preds"], f"{npz_path}:test_preds")
+                    vi = npz["val_indices"] if "val_indices" in npz.files else None
+                    ti = npz["test_indices"] if "test_indices" in npz.files else None
+                    _place_split_array(
+                        full_5, va, vi, va_idx, f"{npz_path}:val_preds", allowed_indices=va_idx
+                    )
+                    _place_split_array(
+                        full_5, te, ti, te_idx, f"{npz_path}:test_preds", allowed_indices=te_idx
+                    )
             elif "preds" in npz.files:
-                pr = _check_5(npz["preds"], f"{npz_path}:preds")
+                pr = _align_b0(npz, npz["preds"], f"{npz_path}:preds")
                 pi = npz["indices"] if "indices" in npz.files else None
-                default_idx = (
-                    va_idx
-                    if default_split == "val"
-                    else te_idx
-                    if default_split == "test"
-                    else np.arange(expected_timesteps, dtype=np.int64)
+                if default_split == "val":
+                    default_idx = va_idx
+                    allowed_idx: Optional[np.ndarray] = va_idx
+                elif default_split == "test":
+                    default_idx = te_idx
+                    allowed_idx = te_idx
+                else:
+                    default_idx = np.arange(expected_timesteps, dtype=np.int64)
+                    allowed_idx = None
+                _place_split_array(
+                    full_5, pr, pi, default_idx, f"{npz_path}:preds", allowed_indices=allowed_idx
                 )
-                _place_split_array(full_5, pr, pi, default_idx, f"{npz_path}:preds")
             else:
                 raise ValueError(
                     f"{npz_path} must contain 'preds' or ('val_preds', 'test_preds'). "
@@ -1368,6 +1627,7 @@ def run_m19_replay(
     seed: int = 0,
     smooth_k: int = 1,
     cooldown: int = 0,
+    video_zone_order: Optional[Union[str, Sequence[int]]] = None,
     num_threshold_quantiles: int = 101,
     repo_root: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
@@ -1400,7 +1660,9 @@ def run_m19_replay(
     grid_test = smooth_wifi_grid_segments(grid_raw, segments["test"], smooth_k=smooth_k)
 
     gt_5, gt_total_raw = load_gt_counts(gt_path)
-    video_preds_3, video_meta = load_video_preds(video_preds_npz, va_idx=va_idx, te_idx=te_idx)
+    video_preds_3, video_meta = load_video_preds(
+        video_preds_npz, va_idx=va_idx, te_idx=te_idx, zone_order=video_zone_order
+    )
     b0_preds_5, b0_meta = load_b0_preds(b0_preds_npz, va_idx=va_idx, te_idx=te_idx)
 
     # Strict zero-leakage threshold selection on Protocol B val ONLY.
@@ -1548,6 +1810,7 @@ def run_m19_replay(
             "seed": int(seed),
             "smooth_k": int(smooth_k),
             "cooldown": int(cooldown),
+            "video_zone_order": _parse_zone_order_arg(video_zone_order),
         },
         "protocol_b": {
             "total_timesteps": TOTAL_TIMESTEPS,

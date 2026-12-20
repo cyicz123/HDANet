@@ -590,3 +590,170 @@ def test_gate_verdict_logic() -> None:
         unseen_max_abs_diff=1e-4,
     )
     assert s_red_drift == "red"
+
+
+# ---------------------------------------------------------------------------
+# 9. Codex R1 regression: explicit 5-col & 3-col zone_order metadata handling
+# ---------------------------------------------------------------------------
+def test_explicit_zone_order_5col_and_3col_and_eval_offline_compat(tmp_path: Path) -> None:
+    _, va_idx, te_idx = get_protocol_b_splits()
+    t = np.arange(TOTAL_TIMESTEPS, dtype=np.float64)[:, None]
+    # Distinct per-zone signatures: col z (1-based) = 10000*z + t
+    canon_5 = np.concatenate([10000.0 * z + t for z in (1, 2, 3, 4, 5)], axis=1)
+    expected_vis_3 = canon_5[:, [2, 3, 4]]  # [S3, S4, S5]
+
+    perm_order = [3, 5, 4, 2, 1]
+    perm_idx_5 = [z - 1 for z in perm_order]  # [2, 4, 3, 1, 0]
+    permuted_5 = canon_5[:, perm_idx_5]
+
+    # (a) 5-column video NPZ with explicit zone_order=[3, 5, 4, 2, 1]
+    p_v5_perm = tmp_path / "vid_5col_perm.npz"
+    np.savez(
+        p_v5_perm,
+        val_preds=permuted_5[va_idx],
+        val_indices=va_idx,
+        test_preds=permuted_5[te_idx],
+        test_indices=te_idx,
+        zone_order=np.array(perm_order, dtype=np.int64),
+    )
+    loaded_v5_perm, _ = load_video_preds(p_v5_perm, va_idx=va_idx, te_idx=te_idx)
+    assert np.array_equal(loaded_v5_perm[va_idx], expected_vis_3[va_idx])
+    assert np.array_equal(loaded_v5_perm[te_idx], expected_vis_3[te_idx])
+
+    # (b) 5-column eval_offline.py format: canonical [S1..S5] with seen_cameras=[3, 5, 4] (NO zone_order)
+    p_v5_eval = tmp_path / "vid_5col_eval_offline.npz"
+    np.savez(
+        p_v5_eval,
+        preds=canon_5,
+        seen_cameras=np.array([3, 5, 4], dtype=np.int64),
+    )
+    loaded_v5_eval, _ = load_video_preds(p_v5_eval, va_idx=va_idx, te_idx=te_idx)
+    assert np.array_equal(loaded_v5_eval[va_idx], expected_vis_3[va_idx])
+    assert np.array_equal(loaded_v5_eval[te_idx], expected_vis_3[te_idx])
+
+    # (c) 5-column NPZ with wrong-length explicit zone_order must fail loudly
+    p_v5_bad = tmp_path / "vid_5col_bad_order.npz"
+    np.savez(
+        p_v5_bad,
+        preds=canon_5,
+        zone_order=np.array([3, 5, 4], dtype=np.int64),
+    )
+    with pytest.raises(ValueError, match="5-column zone_order"):
+        load_video_preds(p_v5_bad, va_idx=va_idx, te_idx=te_idx)
+
+    # (d) 3-column video NPZ with explicit zone_order=[3, 5, 4]
+    perm_3_data = canon_5[:, [2, 4, 3]]  # [S3, S5, S4]
+    p_v3_perm = tmp_path / "vid_3col_perm.npz"
+    np.savez(
+        p_v3_perm,
+        val_preds=perm_3_data[va_idx],
+        val_indices=va_idx,
+        test_preds=perm_3_data[te_idx],
+        test_indices=te_idx,
+        zone_order=np.array([3, 5, 4], dtype=np.int64),
+    )
+    loaded_v3_perm, _ = load_video_preds(p_v3_perm, va_idx=va_idx, te_idx=te_idx)
+    assert np.array_equal(loaded_v3_perm[va_idx], expected_vis_3[va_idx])
+    assert np.array_equal(loaded_v3_perm[te_idx], expected_vis_3[te_idx])
+
+    # (e) Conflicting explicit override vs file metadata raises ValueError
+    with pytest.raises(ValueError, match="Conflicting zone_order"):
+        load_video_preds(p_v3_perm, va_idx=va_idx, te_idx=te_idx, zone_order="3,4,5")
+
+    # (f) 3-column video NPZ without metadata accepts explicit override="3,5,4"
+    p_v3_nometa = tmp_path / "vid_3col_nometa.npz"
+    np.savez(p_v3_nometa, preds=perm_3_data)
+    loaded_v3_ov, _ = load_video_preds(p_v3_nometa, va_idx=va_idx, te_idx=te_idx, zone_order="3,5,4")
+    assert np.array_equal(loaded_v3_ov[va_idx], expected_vis_3[va_idx])
+    assert np.array_equal(loaded_v3_ov[te_idx], expected_vis_3[te_idx])
+
+    # (g) B0 5-column NPZ honors explicit zone_order=[3, 5, 4, 2, 1] and preserves eval_offline format
+    p_b0_perm = tmp_path / "b0_5col_perm.npz"
+    np.savez(p_b0_perm, preds=permuted_5, zone_order=np.array(perm_order, dtype=np.int64))
+    b0_perm, _ = load_b0_preds(p_b0_perm, va_idx=va_idx, te_idx=te_idx)
+    assert np.array_equal(b0_perm[va_idx], canon_5[va_idx])
+    assert np.array_equal(b0_perm[te_idx], canon_5[te_idx])
+
+    p_b0_eval = tmp_path / "b0_5col_eval_offline.npz"
+    np.savez(p_b0_eval, preds=canon_5, seen_cameras=np.array([3, 5, 4], dtype=np.int64))
+    b0_eval, _ = load_b0_preds(p_b0_eval, va_idx=va_idx, te_idx=te_idx)
+    assert np.array_equal(b0_eval[va_idx], canon_5[va_idx])
+    assert np.array_equal(b0_eval[te_idx], canon_5[te_idx])
+
+
+# ---------------------------------------------------------------------------
+# 10. Codex R1 regression: split-labeled full-length test cannot overwrite val
+# ---------------------------------------------------------------------------
+def test_split_isolation_full_length_test_cannot_overwrite_val(tmp_path: Path) -> None:
+    _, va_idx, te_idx = get_protocol_b_splits()
+    data = _make_synthetic_dataset(seed=71)
+
+    # Create dir fixture with clean val.npz and full-length 2280-row test.npz
+    def _build_split_dirs(subdir: Path, corrupt_val_in_test: bool, with_full_indices: bool) -> Tuple[Path, Path, Path, Path]:
+        subdir.mkdir(parents=True, exist_ok=True)
+        bs1_path = subdir / "bs1.mat"
+        scio.savemat(bs1_path, {"des_maps": data["wifi"]})
+        gt_path = subdir / "gt_counts.mat"
+        scio.savemat(gt_path, {"gt_counts": data["gt_6"]})
+
+        vid_dir = subdir / "vid"
+        vid_dir.mkdir()
+        np.savez(vid_dir / "val.npz", preds=data["video_3"][va_idx], indices=va_idx)
+        vid_test_full = data["video_3"].copy()
+        if corrupt_val_in_test:
+            vid_test_full[va_idx] = 99999.0
+        if with_full_indices:
+            np.savez(vid_dir / "test.npz", preds=vid_test_full, indices=np.arange(TOTAL_TIMESTEPS, dtype=np.int64))
+        else:
+            np.savez(vid_dir / "test.npz", preds=vid_test_full)
+
+        b0_dir = subdir / "b0"
+        b0_dir.mkdir()
+        np.savez(b0_dir / "val.npz", preds=data["b0_5"][va_idx], indices=va_idx)
+        b0_test_full = data["b0_5"].copy()
+        if corrupt_val_in_test:
+            b0_test_full[va_idx] = -88888.0
+        if with_full_indices:
+            np.savez(b0_dir / "test.npz", preds=b0_test_full, indices=np.arange(TOTAL_TIMESTEPS, dtype=np.int64))
+        else:
+            np.savez(b0_dir / "test.npz", preds=b0_test_full)
+
+        return bs1_path, vid_dir, b0_dir, gt_path
+
+    for with_idx in (False, True):
+        clean_files = _build_split_dirs(tmp_path / f"clean_{with_idx}", corrupt_val_in_test=False, with_full_indices=with_idx)
+        dirty_files = _build_split_dirs(tmp_path / f"dirty_{with_idx}", corrupt_val_in_test=True, with_full_indices=with_idx)
+
+        v_dirty, _ = load_video_preds(dirty_files[1], va_idx=va_idx, te_idx=te_idx)
+        assert np.array_equal(v_dirty[va_idx], data["video_3"][va_idx])
+        assert np.array_equal(v_dirty[te_idx], data["video_3"][te_idx])
+
+        b_dirty, _ = load_b0_preds(dirty_files[2], va_idx=va_idx, te_idx=te_idx)
+        assert np.array_equal(b_dirty[va_idx], data["b0_5"][va_idx])
+        assert np.array_equal(b_dirty[te_idx], data["b0_5"][te_idx])
+
+        r_clean = run_m19_replay(*clean_files, output_dir=tmp_path / f"out_clean_{with_idx}", random_seeds=5, seed=0)
+        r_dirty = run_m19_replay(*dirty_files, output_dir=tmp_path / f"out_dirty_{with_idx}", random_seeds=5, seed=0)
+        assert r_clean["locked_thresholds"] == r_dirty["locked_thresholds"]
+        assert r_clean["val_metrics"] == r_dirty["val_metrics"]
+        assert r_clean["test_metrics"] == r_dirty["test_metrics"]
+
+    # Single NPZ with full-length val_preds (corrupt at te_idx) & test_preds (corrupt at va_idx)
+    p_single = tmp_path / "single_full_split_keys.npz"
+    va_full_corrupt = data["video_3"].copy()
+    va_full_corrupt[te_idx] = -77777.0
+    te_full_corrupt = data["video_3"].copy()
+    te_full_corrupt[va_idx] = 77777.0
+    np.savez(p_single, val_preds=va_full_corrupt, test_preds=te_full_corrupt)
+    v_single, _ = load_video_preds(p_single, va_idx=va_idx, te_idx=te_idx)
+    assert np.array_equal(v_single[va_idx], data["video_3"][va_idx])
+    assert np.array_equal(v_single[te_idx], data["video_3"][te_idx])
+
+    # Partial cross-split indices in test.npz MUST raise ValueError
+    cross_dir = tmp_path / "cross_split"
+    cross_dir.mkdir()
+    np.savez(cross_dir / "val.npz", preds=data["video_3"][va_idx], indices=va_idx)
+    bad_te_idx = np.concatenate([te_idx, va_idx[:1]])
+    np.savez(cross_dir / "test.npz", preds=data["video_3"][bad_te_idx], indices=bad_te_idx)
+    with pytest.raises(ValueError, match="Cross-split index contamination"):
+        load_video_preds(cross_dir, va_idx=va_idx, te_idx=te_idx)

@@ -93,6 +93,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum seconds between non-forced uploads (default: 0).",
     )
     parser.add_argument(
+        "--video-zone-order",
+        type=str,
+        default=None,
+        help=(
+            "Optional comma-separated column order for --video-preds-npz "
+            "(e.g. '3,4,5', '3,5,4', or '3,5,4,2,1'). When omitted, uses file "
+            "metadata or defaults to [1,2,3,4,5] for 5-col / [3,4,5] for 3-col."
+        ),
+    )
+    parser.add_argument(
         "--output-dir",
         type=str,
         required=True,
@@ -117,6 +127,7 @@ def main() -> None:
         seed=args.seed,
         smooth_k=args.smooth_k,
         cooldown=args.cooldown,
+        video_zone_order=args.video_zone_order,
         repo_root=ROOT,
     )
     summary = {
