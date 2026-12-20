@@ -176,7 +176,19 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
                 ckpt_mode = "last(in-memory)"
 
         log.info(f"Testing checkpoint mode={ckpt_mode}, ckpt_path={ckpt_path}")
-        trainer.test(model=model, datamodule=datamodule, ckpt_path=ckpt_path)
+        test_kwargs: Dict[str, Any] = {
+            "model": model,
+            "datamodule": datamodule,
+            "ckpt_path": ckpt_path,
+        }
+        if (
+            ckpt_path is not None
+            and "weights_only" in inspect.signature(trainer.test).parameters
+        ):
+            # Trusted local Lightning checkpoints store Hydra/OmegaConf ListConfig in
+            # datamodule_hyper_parameters, which PyTorch 2.6+ rejects under weights_only=True.
+            test_kwargs["weights_only"] = False
+        trainer.test(**test_kwargs)
 
     test_metrics = dict(trainer.callback_metrics)
     metric_dict = {**train_metrics, **test_metrics}

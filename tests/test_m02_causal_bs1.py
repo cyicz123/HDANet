@@ -1188,7 +1188,7 @@ def _make_r2_train_cfg(
         cfg.trainer.limit_train_batches = 1
         cfg.trainer.limit_val_batches = 1
         cfg.trainer.limit_test_batches = 1
-        cfg.test = False
+        cfg.test = True
         cfg.extras.print_config = False
         cfg.extras.enforce_tags = False
         cfg.ckpt_path = ckpt_path
@@ -1220,6 +1220,20 @@ def test_r2_p1_1_resume_effective_seed_consistency(tmp_path: Path, monkeypatch) 
         wifi_ckpt,
     )
 
+    def _assert_pure_primitives(obj: Any) -> None:
+        if obj is None or isinstance(obj, (bool, int, float, str)):
+            return
+        if isinstance(obj, list):
+            for item in obj:
+                _assert_pure_primitives(item)
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                assert isinstance(k, str)
+                _assert_pure_primitives(v)
+            return
+        raise AssertionError(f"Non-primitive value in m02_contract: {type(obj)} ({obj!r})")
+
     def _run_and_read_seed(out_dir: Path, overrides: List[str], max_epochs: int, ckpt_path=None):
         cfg = _make_r2_train_cfg(
             data_dir,
@@ -1231,14 +1245,18 @@ def test_r2_p1_1_resume_effective_seed_consistency(tmp_path: Path, monkeypatch) 
             ckpt_path=ckpt_path,
             fusion_video_scheme=1,
         )
+        assert cfg.test is True
         cfg_seed_before = cfg.seed
-        _, obj = train(cfg)
+        metrics, obj = train(cfg)
+        assert "test/total_mae" in metrics
         cfg_seed_after = cfg.seed
         del obj
         gc.collect()
         ckpt = out_dir / "checkpoints" / "last.ckpt"
         raw = torch.load(ckpt, map_location="cpu", weights_only=False)
-        saved_seed = raw["m02_contract"]["train_seed"]
+        contract = raw["m02_contract"]
+        _assert_pure_primitives(contract)
+        saved_seed = contract["train_seed"]
         del raw
         gc.collect()
         return cfg_seed_before, cfg_seed_after, saved_seed, ckpt
