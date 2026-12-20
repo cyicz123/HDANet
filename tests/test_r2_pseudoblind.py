@@ -1328,3 +1328,283 @@ def test_r1_p2_1_video_ckpts_override_alias(exp_name: str) -> None:
         "cam_v2.pth",
         "cam_v3.pth",
     ]
+
+
+# ---------------------------------------------------------------------------
+# 8. Codex R2 Targeted Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_r2_comp_mask_model_contract_mismatch_rejected(tmp_path: Path) -> None:
+    """R2 [P0-3]: ratecount_zero_label with --comp-mask-ckpt rejects mismatched model/net visible_zones."""
+    GlobalHydra.instance().clear()
+    with initialize_config_dir(version_base="1.3", config_dir=str(REPO_ROOT / "configs")):
+        cfg_bad = compose(
+            config_name="train.yaml",
+            overrides=[
+                "experiment=proto_b_r2_zero_label",
+                "model.visible_zones=[5,4,3]",
+                "model.net.visible_zones=[5,4,3]",
+            ],
+        )
+    with pytest.raises(ValueError, match="visible_zones"):
+        resolve_and_validate_hydra_contract(
+            cfg=cfg_bad,
+            cli_method_variant="ratecount_zero_label",
+            require_comp_mask_model=True,
+        )
+
+    # Also test model.net.visible_zones-only override sneaking past cfg.model!
+    GlobalHydra.instance().clear()
+    with initialize_config_dir(version_base="1.3", config_dir=str(REPO_ROOT / "configs")):
+        cfg_net_bad = compose(
+            config_name="train.yaml",
+            overrides=[
+                "experiment=proto_b_r2_zero_label",
+                "model.net.visible_zones=[5,4,3]",
+            ],
+        )
+    with pytest.raises(ValueError, match="model.net.visible_zones"):
+        resolve_and_validate_hydra_contract(
+            cfg=cfg_net_bad,
+            cli_method_variant="ratecount_zero_label",
+            require_comp_mask_model=True,
+        )
+
+    # Consistent config passes cleanly.
+    GlobalHydra.instance().clear()
+    with initialize_config_dir(version_base="1.3", config_dir=str(REPO_ROOT / "configs")):
+        cfg_ok = compose(
+            config_name="train.yaml",
+            overrides=["experiment=proto_b_r2_zero_label"],
+        )
+    contract = resolve_and_validate_hydra_contract(
+        cfg=cfg_ok,
+        cli_method_variant="ratecount_zero_label",
+        require_comp_mask_model=True,
+    )
+    assert contract["blind_pair"] == [1, 2]
+    assert contract["visible_zones"] == [3, 4, 5]
+
+    # Also verify CLI entrypoint rejects mismatch BEFORE data/weight I/O.
+    import sys
+    from unittest.mock import patch
+    from scripts import eval_r2_pseudoblind as eval_mod
+
+    fake_ckpt = tmp_path / "dummy_mode_b.ckpt"
+    torch.save(
+        {
+            "state_dict": {},
+            "hyper_parameters": {
+                "method_variant": "pb_distill",
+                "blind_pair": [1, 2],
+                "visible_zones": [3, 4, 5],
+                "split_protocol": "contiguous_guard",
+                "blind_label_frac": 0.0,
+            },
+        },
+        fake_ckpt,
+    )
+    argv = [
+        "eval_r2_pseudoblind.py",
+        "--experiment",
+        "proto_b_r2_zero_label",
+        "--method-variant",
+        "ratecount_zero_label",
+        "--comp-mask-ckpt",
+        str(fake_ckpt),
+        "-o",
+        "model.visible_zones=[5,4,3]",
+        "-o",
+        "model.net.visible_zones=[5,4,3]",
+        "--output-json",
+        str(tmp_path / "out.json"),
+    ]
+    with patch.object(sys, "argv", argv):
+        with pytest.raises(ValueError, match="visible_zones"):
+            eval_mod.main()
+
+
+def _write_synthetic_adca_dir(root: Path, gt_counts_6col: np.ndarray, seed: int = 2026) -> None:
+    """Create a minimal ADCA-format directory with 2280 timesteps for end-to-end MAT tests."""
+    import h5py
+    import scipy.io as scio
+
+    root.mkdir(parents=True, exist_ok=True)
+    img_dir = root / "imgdata"
+    img_dir.mkdir(parents=True, exist_ok=True)
+
+    # Legacy swap split: 1140 train + 1140 test (disjoint union = 0..2279)
+    rng = np.random.default_rng(seed)
+    all_idx = np.arange(2280, dtype=np.int64)
+    train_idx = all_idx[:1140]
+    test_idx = all_idx[1140:]
+    # File stores raw_test=trainidx, raw_train=testidx (legacy swap convention)
+    with h5py.File(root / "trainidx15rand.mat", "w") as hf:
+        hf.create_dataset("trainidx", data=test_idx.reshape(1, -1))
+        hf.create_dataset("testidx", data=train_idx.reshape(1, -1))
+
+    # WiFi des_maps stored transposed as (80, 140, 2280) so transpose yields (2280, 140, 80)
+    des_maps = rng.uniform(0.0, 1.0, size=(2280, 140, 80)).astype(np.float32)
+    with h5py.File(root / "wifi.mat", "w") as hf:
+        hf.create_dataset("des_maps", data=np.transpose(des_maps))
+
+    scio.savemat(root / "gt_counts.mat", {"gt_counts": gt_counts_6col})
+
+    # Write compact 80x160 RGB videos for cameras 3, 4, 5 (exact uint/float32 ADCA contract)
+    base_tr = np.zeros((1140, 3, 80, 160), dtype=np.float32)
+    base_te = np.zeros((1140, 3, 80, 160), dtype=np.float32)
+    for cam in (3, 4, 5):
+        val = float(cam) * 0.1
+        torch.save(torch.full_like(torch.from_numpy(base_tr), val), img_dir / f"crop_video{cam}_80x160_train.pt")
+        torch.save(torch.full_like(torch.from_numpy(base_te), val), img_dir / f"crop_video{cam}_80x160_test.pt")
+
+
+def test_r2_mat_loading_1e9_hidden_blind_with_fixed_total(tmp_path: Path) -> None:
+    """R2 [P0-4]: Corrupting masked train & ALL val blind cols to 1e9 (Total unchanged) must not crash or alter outputs."""
+    import json
+    import sys
+    from unittest.mock import patch
+    from scripts import eval_r2_pseudoblind as eval_mod
+    from scripts import pretrain_proto_b_camera as pre_mod
+    from src.data.fusion_datamodule import get_protocol_b_splits
+
+    rng = np.random.default_rng(77)
+    gt_5 = rng.integers(0, 10, size=(2280, 5)).astype(np.float64)
+    gt_total = gt_5.sum(axis=1, keepdims=True)
+    gt_clean = np.concatenate([gt_5, gt_total], axis=1)
+
+    tr_idx, va_idx, te_idx = get_protocol_b_splits()
+    train_mask = sample_blind_label_mask(tr_idx, 0.10, "contiguous_survey", survey_seed=42)
+    masked_train_global = tr_idx[~train_mask]
+
+    # Corrupt ONLY masked-out train blind cols AND ALL val blind cols to 1e9 (Total UNCHANGED!)
+    gt_corrupt = gt_clean.copy()
+    gt_corrupt[masked_train_global, 0] = 1e9
+    gt_corrupt[masked_train_global, 1] = 1e9
+    gt_corrupt[va_idx, 0] = 1e9
+    gt_corrupt[va_idx, 1] = 1e9
+
+    clean_dir = tmp_path / "adca_clean"
+    corrupt_dir = tmp_path / "adca_corrupt"
+    _write_synthetic_adca_dir(clean_dir, gt_clean)
+    _write_synthetic_adca_dir(corrupt_dir, gt_corrupt)
+
+    # 1. LabelBudgetDataModule loads both MAT dirs and matches bitwise!
+    dm_clean = LabelBudgetDataModule(
+        data_dir=str(clean_dir),
+        wifi_file="wifi.mat",
+        blind_pair=[1, 2],
+        blind_label_frac=0.10,
+        sampling_mode="contiguous_survey",
+        survey_seed=42,
+        batch_size=64,
+        num_workers=0,
+    )
+    dm_corrupt = LabelBudgetDataModule(
+        data_dir=str(corrupt_dir),
+        wifi_file="wifi.mat",
+        blind_pair=[1, 2],
+        blind_label_frac=0.10,
+        sampling_mode="contiguous_survey",
+        survey_seed=42,
+        batch_size=64,
+        num_workers=0,
+    )
+    dm_clean.setup()
+    dm_corrupt.setup()
+    assert np.max(np.abs(dm_clean.data_train.visible_targets - dm_corrupt.data_train.visible_targets)) == 0.0
+    assert np.max(np.abs(dm_clean.data_train.blind_targets - dm_corrupt.data_train.blind_targets)) == 0.0
+    assert np.max(np.abs(dm_clean.data_val.visible_targets - dm_corrupt.data_val.visible_targets)) == 0.0
+    assert np.max(np.abs(dm_clean.data_val.blind_targets - dm_corrupt.data_val.blind_targets)) == 0.0
+    assert np.all(dm_corrupt.data_val.blind_targets == 0.0)
+
+    # 2. eval_r2_pseudoblind.py --split val reads both MAT dirs and emits identical JSON!
+    torch.manual_seed(321)
+    net = _build_net("wifi_only_lowlabel", blind_pair=[1, 2], blind_label_frac=0.10)
+    mod = PseudoBlindLitModule(
+        net=net,
+        method_variant="wifi_only_lowlabel",
+        blind_pair=[1, 2],
+        visible_zones=[3, 4, 5],
+        blind_label_frac=0.10,
+        sampling_mode="contiguous_survey",
+        split_protocol="contiguous_guard",
+    )
+    ckpt_path = tmp_path / "wifi_low.ckpt"
+    torch.save(
+        {
+            "state_dict": mod.state_dict(),
+            "hyper_parameters": dict(mod.hparams),
+        },
+        ckpt_path,
+    )
+
+    out_clean_json = tmp_path / "eval_clean.json"
+    out_corrupt_json = tmp_path / "eval_corrupt.json"
+    for d_dir, out_j in ((clean_dir, out_clean_json), (corrupt_dir, out_corrupt_json)):
+        argv = [
+            "eval_r2_pseudoblind.py",
+            "--experiment",
+            "proto_b_r2_wifi_only_lowlabel",
+            "--method-variant",
+            "wifi_only_lowlabel",
+            "--ckpt",
+            str(ckpt_path),
+            "--split",
+            "val",
+            "--device",
+            "cpu",
+            "-o",
+            f"data.data_dir={d_dir.as_posix()}",
+            "-o",
+            "data.wifi_file=wifi.mat",
+            "--output-json",
+            str(out_j),
+        ]
+        with patch.object(sys, "argv", argv):
+            eval_mod.main()
+
+    j_clean = json.loads(out_clean_json.read_text(encoding="utf-8"))
+    j_corrupt = json.loads(out_corrupt_json.read_text(encoding="utf-8"))
+    assert j_clean == j_corrupt
+    assert j_clean["eval_scope"] == "val_visible_only_zero_leakage"
+    assert j_clean["U"] is None and j_clean["D"] is None and j_clean["Cancel%"] is None
+
+    # 3. pretrain_proto_b_camera.py reads MAT with outer val/test set to 1e9 (Total unchanged) -> bitwise identical!
+    gt_pre_corrupt = gt_clean.copy()
+    gt_pre_corrupt[va_idx, :5] = 1e9
+    gt_pre_corrupt[te_idx, :5] = 1e9
+    import scipy.io as scio
+    scio.savemat(corrupt_dir / "gt_counts.mat", {"gt_counts": gt_pre_corrupt})
+
+    out_pre_clean = tmp_path / "pre_clean"
+    out_pre_corrupt = tmp_path / "pre_corrupt"
+    for d_dir, o_dir in ((clean_dir, out_pre_clean), (corrupt_dir, out_pre_corrupt)):
+        argv = [
+            "pretrain_proto_b_camera.py",
+            "--cameras",
+            "3",
+            "--data-dir",
+            str(d_dir),
+            "--output-dir",
+            str(o_dir),
+            "--epochs",
+            "1",
+            "--batch-size",
+            "608",
+            "--min-select-epoch",
+            "1",
+            "--seed",
+            "42",
+            "--device",
+            "cpu",
+        ]
+        with patch.object(sys, "argv", argv):
+            pre_mod.main()
+
+    ck_c = torch.load(out_pre_clean / "video_resnet_v3_proto_b.pth", map_location="cpu", weights_only=True)
+    ck_p = torch.load(out_pre_corrupt / "video_resnet_v3_proto_b.pth", map_location="cpu", weights_only=True)
+    assert ck_c["epoch"] == ck_p["epoch"]
+    for k in ck_c["model"]:
+        assert torch.max(torch.abs(ck_c["model"][k] - ck_p["model"][k])).item() == 0.0

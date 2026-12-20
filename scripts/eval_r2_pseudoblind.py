@@ -114,6 +114,7 @@ def resolve_and_validate_hydra_contract(
     cli_blind_label_frac: Optional[float] = None,
     cli_sampling_mode: Optional[str] = None,
     cli_split_protocol: Optional[str] = None,
+    require_comp_mask_model: bool = False,
 ) -> Dict[str, Any]:
     """Enforce single-source-of-truth contract across resolved Hydra ``cfg`` and explicit CLI flags."""
     data_cfg = to_native(cfg.data)
@@ -127,9 +128,11 @@ def resolve_and_validate_hydra_contract(
     cfg_frac = validate_blind_label_frac(data_cfg["blind_label_frac"])
     cfg_mode = str(data_cfg["sampling_mode"])
 
-    # Cross-check cfg.model against cfg.data for neural variants.
+    # Cross-check cfg.model and cfg.model.net against cfg.data for neural variants
+    # AND for ratecount_zero_label when --comp-mask-ckpt is supplied.
     is_ratecount = cli_method_variant in ("ratecount_zero_label", "ratecount_uniform_approx")
-    if not is_ratecount and model_cfg:
+    check_model = (not is_ratecount) or bool(require_comp_mask_model)
+    if check_model and model_cfg:
         m_bp, m_vis = resolve_zone_split(
             model_cfg.get("blind_pair", cfg_bp),
             model_cfg.get("visible_zones", cfg_vis),
@@ -154,11 +157,49 @@ def resolve_and_validate_hydra_contract(
                 f"Hydra contract mismatch: cfg.data.blind_label_frac={cfg_frac} != "
                 f"cfg.model.blind_label_frac={model_cfg['blind_label_frac']}."
             )
-        if "method_variant" in model_cfg and str(model_cfg["method_variant"]) != cli_method_variant:
+        if is_ratecount:
+            mask_cfg_variant = str(model_cfg.get("method_variant", ""))
+            if mask_cfg_variant not in MASK_CAPABLE_VARIANTS:
+                raise ValueError(
+                    f"Hydra contract mismatch: cfg.model.method_variant={mask_cfg_variant!r} "
+                    f"cannot supply a visible spatial mask; expected one of {MASK_CAPABLE_VARIANTS}."
+                )
+        elif "method_variant" in model_cfg and str(model_cfg["method_variant"]) != cli_method_variant:
             raise ValueError(
                 f"CLI/Hydra contract mismatch: --method-variant={cli_method_variant!r} != "
                 f"cfg.model.method_variant={model_cfg['method_variant']!r}."
             )
+
+        # Also validate cfg.model.net directly so `-o model.net.visible_zones=[...]` cannot slip through!
+        net_cfg = model_cfg.get("net")
+        if isinstance(net_cfg, dict):
+            n_bp, n_vis = resolve_zone_split(
+                net_cfg.get("blind_pair", cfg_bp),
+                net_cfg.get("visible_zones", cfg_vis),
+            )
+            if n_bp != cfg_bp:
+                raise ValueError(
+                    f"Hydra contract mismatch: cfg.data.blind_pair={cfg_bp} != cfg.model.net.blind_pair={n_bp}."
+                )
+            if n_vis != cfg_vis:
+                raise ValueError(
+                    f"Hydra contract mismatch: cfg.data.visible_zones={cfg_vis} != cfg.model.net.visible_zones={n_vis}."
+                )
+            if "blind_label_frac" in net_cfg and not math.isclose(
+                float(net_cfg["blind_label_frac"]), cfg_frac, rel_tol=0.0, abs_tol=1e-9
+            ):
+                raise ValueError(
+                    f"Hydra contract mismatch: cfg.data.blind_label_frac={cfg_frac} != "
+                    f"cfg.model.net.blind_label_frac={net_cfg['blind_label_frac']}."
+                )
+            if "method_variant" in net_cfg:
+                net_variant = str(net_cfg["method_variant"])
+                expected_v = str(model_cfg.get("method_variant", cli_method_variant)) if is_ratecount else cli_method_variant
+                if net_variant != expected_v:
+                    raise ValueError(
+                        f"Hydra contract mismatch: cfg.model.net.method_variant={net_variant!r} != "
+                        f"expected {expected_v!r}."
+                    )
 
     # Validate every explicitly passed CLI flag against resolved Hydra config.
     if cli_blind_pair is not None:
@@ -605,6 +646,7 @@ def main() -> None:
         cli_blind_label_frac=args.blind_label_frac,
         cli_sampling_mode=args.sampling_mode,
         cli_split_protocol=args.split_protocol,
+        require_comp_mask_model=bool(args.comp_mask_ckpt),
     )
     bp = contract["blind_pair"]
     vis = contract["visible_zones"]
@@ -644,7 +686,7 @@ def main() -> None:
             expected_visible_zones=vis,
             expected_split_protocol=proto,
             expected_blind_label_frac=0.0,
-            expected_method_variant=mask_variant,
+            expected_method_variant=str(to_native(cfg.model).get("method_variant", mask_variant)),
         )
     elif not is_ratecount:
         ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=True)

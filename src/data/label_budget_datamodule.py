@@ -24,6 +24,7 @@ from collections.abc import Mapping
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
+import scipy.io as scio
 import torch
 from lightning import LightningDataModule
 from omegaconf import DictConfig, ListConfig, OmegaConf
@@ -32,7 +33,6 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 from src.data.fusion_datamodule import (
     BLOCK_SIZE,
     get_protocol_b_splits,
-    load_labels_array,
     load_split_indices,
     load_wifi_array,
     reconstruct_full_video,
@@ -60,6 +60,35 @@ def to_native(obj: Any) -> Any:
     if isinstance(obj, np.generic):
         return obj.item()
     return obj
+
+
+def load_raw_gt_counts(label_path: str) -> np.ndarray:
+    """Load raw ``gt_counts`` matrix ``(T, >=6)`` WITHOUT pre-mask full-table Total assertion.
+
+    Only checks 2D shape with at least 6 columns so split-and-mask-first callers can validate
+    ``sum(S1..S5) == Total`` strictly on rows permitted to expose all 5 zones.
+    """
+    raw = scio.loadmat(label_path)["gt_counts"]
+    if raw.ndim != 2 or raw.shape[1] < 6:
+        raise ValueError(f"Expected gt_counts with >= 6 columns, got shape {raw.shape}")
+    return np.asarray(raw[:, :6], dtype=np.float64)
+
+
+def _assert_gt_identity_on_rows(
+    gt_6col: np.ndarray,
+    rows_mask: Optional[np.ndarray],
+    split_name: str,
+) -> None:
+    """Verify ``sum(S1..S5) == Total`` ONLY on rows allowed to expose all 5 zones."""
+    sub = gt_6col if rows_mask is None else gt_6col[np.asarray(rows_mask, dtype=bool)]
+    if len(sub) == 0:
+        return
+    zone_sum = np.sum(sub[:, :5], axis=1)
+    total = sub[:, 5]
+    if not np.allclose(zone_sum, total, atol=1e-4):
+        raise AssertionError(
+            f"GT invariant violated on exposed {split_name} rows: sum(gt_counts[:, :5]) != gt_counts[:, 5]"
+        )
 
 
 def validate_blind_label_frac(blind_label_frac: float) -> float:
@@ -560,7 +589,28 @@ class LabelBudgetDataModule(LightningDataModule):
         trainidx, testidx = load_split_indices(index_path)
         tr_idx, va_idx, te_idx = get_protocol_b_splits()
         wifi_all = load_wifi_array(wifi_path)
-        labels_all = load_labels_array(label_path)
+        raw_gt = load_raw_gt_counts(label_path)
+
+        # Split & mask FIRST; validate finite visible columns on all splits, and check
+        # sum(S1..S5) == Total ONLY on rows permitted to expose all 5 zones!
+        vis_cols = [z - 1 for z in self.visible_zones]
+        for s_name, s_idx in (("train", tr_idx), ("val", va_idx), ("test", te_idx)):
+            if not np.all(np.isfinite(raw_gt[s_idx][:, vis_cols])):
+                raise ValueError(f"Non-finite visible zone label detected in {s_name} split.")
+
+        train_mask = sample_blind_label_mask(
+            indices=tr_idx,
+            blind_label_frac=self.blind_label_frac,
+            sampling_mode=self.sampling_mode,
+            survey_seed=self.survey_seed,
+        )
+        full_budget = self.blind_label_frac >= 1.0
+        _assert_gt_identity_on_rows(raw_gt[te_idx], None, "test")
+        if full_budget:
+            _assert_gt_identity_on_rows(raw_gt[tr_idx], None, "train")
+            _assert_gt_identity_on_rows(raw_gt[va_idx], None, "val")
+        elif np.any(train_mask):
+            _assert_gt_identity_on_rows(raw_gt[tr_idx], train_mask, "train_labeled")
 
         # Load ONLY visible zone cameras (exact 1-based mapping: z -> crop_video{z}).
         cam_full = [
@@ -569,18 +619,22 @@ class LabelBudgetDataModule(LightningDataModule):
         ]
         vis_video_all = np.concatenate(cam_full, axis=1)  # (2280, 3*num_vis, 80, 160)
 
+        labels_5zone_tr = raw_gt[tr_idx, :5].astype(np.float32)
+        labels_5zone_va = raw_gt[va_idx, :5].astype(np.float32)
+        labels_5zone_te = raw_gt[te_idx, :5].astype(np.float32)
+
         self._build_datasets(
             wifi_train=wifi_all[tr_idx],
             vis_video_train=vis_video_all[tr_idx],
-            labels_train=labels_all[tr_idx],
+            labels_train=labels_5zone_tr,
             tr_idx=tr_idx,
             wifi_val=wifi_all[va_idx],
             vis_video_val=vis_video_all[va_idx],
-            labels_val=labels_all[va_idx],
+            labels_val=labels_5zone_va,
             va_idx=va_idx,
             wifi_test=wifi_all[te_idx],
             vis_video_test=vis_video_all[te_idx],
-            labels_test=labels_all[te_idx],
+            labels_test=labels_5zone_te,
             te_idx=te_idx,
         )
 

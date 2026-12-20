@@ -35,10 +35,10 @@ rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
 from src.data.fusion_datamodule import (
     BLOCK_SIZE,
     get_protocol_b_splits,
-    load_labels_array,
     load_split_indices,
     reconstruct_full_video,
 )
+from src.data.label_budget_datamodule import load_raw_gt_counts
 from src.models.components.detection_resnet import DetectionResNet34
 
 DEFAULT_CAMERA_LR: Dict[int, float] = {1: 9e-4, 2: 9e-4, 3: 8e-4, 4: 7e-4, 5: 1e-3}
@@ -289,7 +289,7 @@ def main() -> None:
 
     trainidx, testidx = load_split_indices(os.path.join(args.data_dir, args.index_file))
     tr_idx, _, _ = get_protocol_b_splits()
-    labels_all = load_labels_array(os.path.join(args.data_dir, args.label_file))
+    raw_gt = load_raw_gt_counts(os.path.join(args.data_dir, args.label_file))
     img_data_dir = os.path.join(args.data_dir, args.img_dir)
 
     summary: Dict[str, Any] = {
@@ -312,7 +312,9 @@ def main() -> None:
             testidx=testidx,
         )
         # Strictly outer train split and single-camera ground-truth label column only!
-        cam_train_labels = labels_all[tr_idx, int(cam_id) - 1 : int(cam_id)]
+        cam_train_labels = raw_gt[tr_idx, int(cam_id) - 1 : int(cam_id)].astype(np.float32)
+        if not np.all(np.isfinite(cam_train_labels)):
+            raise ValueError(f"Non-finite training label detected for camera V{int(cam_id)}.")
         res = pretrain_single_camera(
             cam_id=int(cam_id),
             x_train=full_video[tr_idx],
