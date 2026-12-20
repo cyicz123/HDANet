@@ -1,4 +1,5 @@
 import argparse
+from functools import partial
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -598,6 +599,7 @@ def test_eval_offline_seed_propagation(tmp_path: Path, monkeypatch: pytest.Monke
     npz_out = tmp_path / "preds_m03.npz"
     res_hydra = _run(ckpt_from_hydra, npz_path=npz_out)
     assert res_hydra["seed"] == 1337
+    assert res_hydra["seed_source"] == "run_hydra_config"
     assert res_hydra["split_protocol"] == "contiguous_guard"
     assert res_hydra["evaluation_type"] == "real_gt"
     assert isinstance(res_hydra["git_commit"], str) and len(res_hydra["git_commit"]) >= 7
@@ -610,15 +612,111 @@ def test_eval_offline_seed_propagation(tmp_path: Path, monkeypatch: pytest.Monke
     # 2) Inherit from ckpt["seed"]
     res_ckpt_seed = _run(ckpt_with_seed)
     assert res_ckpt_seed["seed"] == 2025
+    assert res_ckpt_seed["seed_source"] == "checkpoint"
 
     # 3) Inherit from ckpt["hyper_parameters"]["seed"]
     res_hp_seed = _run(ckpt_with_hp_seed)
     assert res_hp_seed["seed"] == 77
+    assert res_hp_seed["seed_source"] == "checkpoint_hparams"
 
-    # 4) Explicit -o seed= overrides inherited metadata
+    # 4) Explicit -o seed= overrides inherited metadata (including seed=null and seed=0)
     res_override = _run(ckpt_from_hydra, extra_overrides=["seed=314"])
     assert res_override["seed"] == 314
+    assert res_override["seed_source"] == "hydra_override"
+
+    res_override_null = _run(ckpt_from_hydra, extra_overrides=["seed=null"])
+    assert res_override_null["seed"] is None
+    assert res_override_null["seed_source"] == "hydra_override"
+
+    res_override_zero = _run(ckpt_from_hydra, extra_overrides=["seed=0"])
+    assert res_override_zero["seed"] == 0
+    assert res_override_zero["seed_source"] == "hydra_override"
 
     # 5) Explicit --seed overrides both -o seed= and inherited metadata
     res_cli = _run(ckpt_from_hydra, cli_seed=999, extra_overrides=["seed=314"])
     assert res_cli["seed"] == 999
+    assert res_cli["seed_source"] == "cli_flag"
+
+    # 6) Regression (R1 P1a): real Lightning checkpoint saved from a seed=1337 run,
+    #    copied standalone WITHOUT .hydra/, recovers seed=1337 via on_save_checkpoint.
+    lit_seeded = FusionLitModule(
+        net=FusionNetRoleSeparated(wifi_cfg, video_cfg, fusion_cfg),
+        optimizer=partial(torch.optim.Adam, lr=1e-3),
+        scheduler=None,
+        compile=False,
+        loss_type="zone_l1_total",
+        lambda_total=0.2,
+        train_seed=1337,
+    )
+    ds_tiny = _SyntheticFusionDataset(n=2, scheme=3, seed=5)
+    dl_tiny = DataLoader(ds_tiny, batch_size=2, shuffle=False)
+    trainer_dir = tmp_path / "trainer_seeded"
+    trainer = L.Trainer(
+        max_epochs=1,
+        accelerator="cpu",
+        devices=1,
+        logger=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        enable_checkpointing=False,
+        default_root_dir=str(trainer_dir),
+    )
+    trainer.fit(lit_seeded, train_dataloaders=dl_tiny, val_dataloaders=dl_tiny)
+    saved_ckpt = trainer_dir / "saved_seeded.ckpt"
+    trainer.save_checkpoint(str(saved_ckpt))
+    standalone_dir = tmp_path / "standalone_only_ckpt"
+    standalone_dir.mkdir(parents=True, exist_ok=True)
+    standalone_ckpt = standalone_dir / "model.ckpt"
+    standalone_ckpt.write_bytes(saved_ckpt.read_bytes())
+    assert not (standalone_dir / ".hydra").exists()
+    res_standalone = _run(standalone_ckpt)
+    assert res_standalone["seed"] == 1337
+    assert res_standalone["seed_source"] == "checkpoint"
+
+    # 7) Explicit train_seed=None persists None even if PL_GLOBAL_SEED is set in env
+    monkeypatch.setenv("PL_GLOBAL_SEED", "54321")
+    lit_unseeded = FusionLitModule(
+        net=FusionNetRoleSeparated(wifi_cfg, video_cfg, fusion_cfg),
+        optimizer=None,
+        scheduler=None,
+        compile=False,
+        loss_type="zone_l1_total",
+        lambda_total=0.2,
+        train_seed=None,
+    )
+    ckpt_payload: Dict = {}
+    lit_unseeded.on_save_checkpoint(ckpt_payload)
+    assert "seed" in ckpt_payload and ckpt_payload["seed"] is None
+    ckpt_explicit_none = tmp_path / "ckpt_explicit_none.ckpt"
+    torch.save({"state_dict": lit.state_dict(), **ckpt_payload}, ckpt_explicit_none)
+    res_explicit_none = _run(ckpt_explicit_none)
+    assert res_explicit_none["seed"] is None
+    assert res_explicit_none["seed_source"] == "checkpoint"
+
+    # 8) Regression (R1 P1b): adjacent .hydra/config.yaml with explicit seed: null emits null (NOT 42)
+    run_null = tmp_path / "run_null"
+    (run_null / "checkpoints").mkdir(parents=True)
+    (run_null / ".hydra").mkdir(parents=True)
+    OmegaConf.save(OmegaConf.create({"seed": None}), run_null / ".hydra" / "config.yaml")
+    ckpt_null_hydra = run_null / "checkpoints" / "best.ckpt"
+    torch.save({"state_dict": lit.state_dict()}, ckpt_null_hydra)
+    res_null_hydra = _run(ckpt_null_hydra)
+    assert res_null_hydra["seed"] is None
+    assert res_null_hydra["seed_source"] == "run_hydra_config"
+
+    # 9) Regression (R1 P1c): legacy checkpoint with NO embedded seed and NO .hydra/ emits null (NOT 42)
+    legacy_dir = tmp_path / "legacy_no_meta"
+    legacy_dir.mkdir(parents=True)
+    legacy_ckpt = legacy_dir / "legacy.ckpt"
+    torch.save({"state_dict": lit.state_dict()}, legacy_ckpt)
+    res_legacy_none = _run(legacy_ckpt)
+    assert res_legacy_none["seed"] is None
+    assert res_legacy_none["seed_source"] == "unspecified"
+
+    res_legacy_cli = _run(legacy_ckpt, cli_seed=77)
+    assert res_legacy_cli["seed"] == 77
+    assert res_legacy_cli["seed_source"] == "cli_flag"
+
+    res_legacy_override = _run(legacy_ckpt, extra_overrides=["seed=77"])
+    assert res_legacy_override["seed"] == 77
+    assert res_legacy_override["seed_source"] == "hydra_override"

@@ -26,14 +26,21 @@ log = RankedLogger(__name__, rank_zero_only=True)
 @task_wrapper
 def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Trains the model and optionally evaluates on a testset."""
-    if cfg.get("seed"):
-        L.seed_everything(cfg.seed, workers=True)
+    raw_seed = cfg.get("seed")
+    if raw_seed is not None:
+        L.seed_everything(int(raw_seed), workers=True)
 
     log.info(f"Instantiating datamodule <{cfg.data._target_}>")
     datamodule: LightningDataModule = hydra.utils.instantiate(cfg.data)
 
     log.info(f"Instantiating model <{cfg.model._target_}>")
     model: LightningModule = hydra.utils.instantiate(cfg.model)
+    effective_seed = int(raw_seed) if raw_seed is not None else None
+    if hasattr(model, "set_train_seed"):
+        model.set_train_seed(effective_seed)
+    else:
+        model._train_seed = effective_seed
+        model._train_seed_set = True
 
     validate_datamodule_model_contract(datamodule, model)
 

@@ -7,6 +7,7 @@ from lightning import LightningModule
 from torchmetrics import MeanAbsoluteError, MeanMetric, MeanSquaredError, Metric
 
 VALID_LOSS_TYPES = ("mse", "zone_l1_total")
+_UNSET_SEED = object()
 
 
 class SumZoneMAE(Metric):
@@ -116,13 +117,19 @@ class FusionLitModule(LightningModule):
         compile: bool,
         loss_type: str = "mse",
         lambda_total: float = 0.2,
+        train_seed: Any = _UNSET_SEED,
     ) -> None:
         super().__init__()
         if loss_type not in VALID_LOSS_TYPES:
             raise ValueError(
                 f"Invalid loss_type {loss_type!r}. Expected one of {VALID_LOSS_TYPES}."
             )
-        self.save_hyperparameters(logger=False, ignore=["net"])
+        self.save_hyperparameters(logger=False, ignore=["net", "train_seed"])
+
+        self._train_seed: Optional[int] = None
+        self._train_seed_set: bool = False
+        if train_seed is not _UNSET_SEED:
+            self.set_train_seed(train_seed)
 
         self.net = net
         self.loss_type = loss_type
@@ -193,6 +200,21 @@ class FusionLitModule(LightningModule):
         elif single_mae is not None and single_mse is not None:
             single_mae.reset()
             single_mse.reset()
+
+    def set_train_seed(self, seed: Optional[int]) -> None:
+        """Record the effective run seed (including explicit None) for checkpoint provenance."""
+        self._train_seed = int(seed) if seed is not None else None
+        self._train_seed_set = True
+
+    def on_save_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
+        if getattr(self, "_train_seed_set", False):
+            checkpoint["seed"] = self._train_seed
+
+    def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
+        if "seed" in checkpoint:
+            raw_seed = checkpoint["seed"]
+            self._train_seed = int(raw_seed) if raw_seed is not None else None
+            self._train_seed_set = True
 
     def forward(self, x: Any) -> torch.Tensor:
         return self.net(x)

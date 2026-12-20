@@ -1,9 +1,10 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import hydra
 import numpy as np
@@ -52,21 +53,27 @@ def _get_git_commit(project_root: Path) -> Optional[str]:
         return None
 
 
-def _has_explicit_seed_override(overrides: Sequence[str]) -> bool:
+_SEED_OVERRIDE_RE = re.compile(r"^(?:\+\+|\+|~)?seed(?:=|$)")
+
+
+def _find_explicit_seed_override(overrides: Sequence[str]) -> Optional[str]:
+    matched: Optional[str] = None
     for item in overrides:
         text = str(item).strip()
-        if text.startswith("seed=") or text.startswith("+seed="):
-            return True
-    return False
+        if _SEED_OVERRIDE_RE.match(text):
+            matched = text
+    return matched
 
 
-def _extract_seed_from_ckpt_or_run(ckpt: Any, ckpt_path: str) -> Optional[int]:
+def _extract_seed_from_ckpt_or_run(ckpt: Any, ckpt_path: str) -> Tuple[Optional[int], Optional[str]]:
     if isinstance(ckpt, dict):
-        if ckpt.get("seed") is not None:
-            return int(ckpt["seed"])
+        if "seed" in ckpt:
+            raw = ckpt["seed"]
+            return (int(raw) if raw is not None else None, "checkpoint")
         hparams = ckpt.get("hyper_parameters")
-        if isinstance(hparams, dict) and hparams.get("seed") is not None:
-            return int(hparams["seed"])
+        if isinstance(hparams, dict) and "seed" in hparams:
+            raw = hparams["seed"]
+            return (int(raw) if raw is not None else None, "checkpoint_hparams")
 
     ckpt_p = Path(ckpt_path).resolve()
     candidate_configs = [
@@ -77,11 +84,12 @@ def _extract_seed_from_ckpt_or_run(ckpt: Any, ckpt_path: str) -> Optional[int]:
         if cfg_path.is_file():
             try:
                 run_cfg = OmegaConf.load(cfg_path)
-                if run_cfg.get("seed") is not None:
-                    return int(run_cfg["seed"])
+                if "seed" in run_cfg:
+                    raw = run_cfg["seed"]
+                    return (int(raw) if raw is not None else None, "run_hydra_config")
             except Exception:
                 continue
-    return None
+    return (None, None)
 
 
 def _resolve_eval_seed(
@@ -90,15 +98,18 @@ def _resolve_eval_seed(
     cfg_seed: Any,
     ckpt: Any,
     ckpt_path: str,
-) -> Optional[int]:
+) -> Tuple[Optional[int], str]:
     if cli_seed is not None:
-        return int(cli_seed)
-    if _has_explicit_seed_override(overrides):
-        return int(cfg_seed) if cfg_seed is not None else None
-    inherited = _extract_seed_from_ckpt_or_run(ckpt, ckpt_path)
-    if inherited is not None:
-        return inherited
-    return int(cfg_seed) if cfg_seed is not None else None
+        return (int(cli_seed), "cli_flag")
+    seed_override = _find_explicit_seed_override(overrides)
+    if seed_override is not None:
+        if seed_override.startswith("~"):
+            return (None, "hydra_override")
+        return (int(cfg_seed) if cfg_seed is not None else None, "hydra_override")
+    inherited_seed, inherited_source = _extract_seed_from_ckpt_or_run(ckpt, ckpt_path)
+    if inherited_source is not None:
+        return (inherited_seed, inherited_source)
+    return (None, "unspecified")
 
 
 def _save_preds_npz(
@@ -269,7 +280,7 @@ def evaluate_fusion_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
         unseen_zones=computed["unseen_zones"],
     )
 
-    resolved_seed = _resolve_eval_seed(
+    resolved_seed, seed_source = _resolve_eval_seed(
         cli_seed=args.seed,
         overrides=overrides,
         cfg_seed=cfg.get("seed"),
@@ -285,6 +296,7 @@ def evaluate_fusion_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
         "fusion_video_scheme": int(datamodule.hparams.fusion_video_scheme),
         "video_list": [int(x) for x in datamodule.hparams.video_list],
         "seed": resolved_seed,
+        "seed_source": seed_source,
         "git_commit": _get_git_commit(project_root),
         "evaluation_type": "real_gt",
         **computed,
@@ -367,8 +379,10 @@ def evaluate_wifi_only_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
         unseen_zones=computed["unseen_zones"],
     )
 
-    resolved_seed = args.seed
-    if resolved_seed is None:
+    if args.seed is not None:
+        resolved_seed, seed_source = int(args.seed), "cli_flag"
+    else:
+        raw_ckpt = None
         try:
             raw_ckpt = torch.load(
                 args.wifi_only_ckpt,
@@ -376,9 +390,15 @@ def evaluate_wifi_only_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
                 weights_only=False,
                 pickle_module=_AuthorCompatPickleModule,
             )
-            resolved_seed = _extract_seed_from_ckpt_or_run(raw_ckpt, args.wifi_only_ckpt)
         except Exception:
-            resolved_seed = None
+            raw_ckpt = None
+        inherited_seed, inherited_source = _extract_seed_from_ckpt_or_run(
+            raw_ckpt, args.wifi_only_ckpt
+        )
+        if inherited_source is not None:
+            resolved_seed, seed_source = inherited_seed, inherited_source
+        else:
+            resolved_seed, seed_source = None, "unspecified"
 
     result = {
         "mode": "wifi_only",
@@ -388,6 +408,7 @@ def evaluate_wifi_only_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
         "fusion_video_scheme": int(args.fusion_video_scheme),
         "video_list": [int(x) for x in args.video_list],
         "seed": resolved_seed,
+        "seed_source": seed_source,
         "git_commit": _get_git_commit(project_root),
         "evaluation_type": "real_gt",
         **computed,
