@@ -2,8 +2,75 @@ from functools import partial
 from typing import Any, Dict, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 from lightning import LightningModule
-from torchmetrics import MeanAbsoluteError, MeanSquaredError, Metric
+from torchmetrics import MeanAbsoluteError, MeanMetric, MeanSquaredError, Metric
+
+VALID_LOSS_TYPES = ("mse", "zone_l1_total")
+
+
+class SumZoneMAE(Metric):
+    """Exact epoch-level sum of per-zone MAEs: sum_i mean_t |e_{t,i}|."""
+
+    full_state_update = False
+
+    def __init__(self, num_cameras: int) -> None:
+        super().__init__()
+        self.add_state(
+            "sum_abs_zone",
+            default=torch.zeros(num_cameras, dtype=torch.float64),
+            dist_reduce_fx="sum",
+        )
+        self.add_state(
+            "count",
+            default=torch.tensor(0, dtype=torch.long),
+            dist_reduce_fx="sum",
+        )
+
+    def update(self, preds: torch.Tensor, targets: torch.Tensor) -> None:
+        diff = torch.abs(preds.to(torch.float64) - targets.to(torch.float64))
+        self.sum_abs_zone += torch.sum(diff, dim=0)
+        self.count += preds.shape[0]
+
+    def compute(self) -> torch.Tensor:
+        denom = torch.clamp(self.count, min=1).to(torch.float64)
+        return torch.sum(self.sum_abs_zone / denom)
+
+
+class CancelRatio(Metric):
+    """Exact epoch-level error cancellation ratio: (sum_zone_mae - total_mae) / max(sum_zone_mae, 1e-8)."""
+
+    full_state_update = False
+
+    def __init__(self, num_cameras: int) -> None:
+        super().__init__()
+        self.add_state(
+            "sum_abs_zone",
+            default=torch.zeros(num_cameras, dtype=torch.float64),
+            dist_reduce_fx="sum",
+        )
+        self.add_state(
+            "sum_abs_total",
+            default=torch.tensor(0.0, dtype=torch.float64),
+            dist_reduce_fx="sum",
+        )
+        self.add_state(
+            "count",
+            default=torch.tensor(0, dtype=torch.long),
+            dist_reduce_fx="sum",
+        )
+
+    def update(self, preds: torch.Tensor, targets: torch.Tensor) -> None:
+        diff = preds.to(torch.float64) - targets.to(torch.float64)
+        self.sum_abs_zone += torch.sum(torch.abs(diff), dim=0)
+        self.sum_abs_total += torch.sum(torch.abs(torch.sum(diff, dim=1)))
+        self.count += preds.shape[0]
+
+    def compute(self) -> torch.Tensor:
+        denom = torch.clamp(self.count, min=1).to(torch.float64)
+        sum_zone_mae = torch.sum(self.sum_abs_zone / denom)
+        total_mae = self.sum_abs_total / denom
+        return (sum_zone_mae - total_mae) / torch.clamp(sum_zone_mae, min=1e-8)
 
 
 class CrowdTotalMAPE(Metric):
@@ -47,18 +114,31 @@ class FusionLitModule(LightningModule):
         optimizer: Any,
         scheduler: Any,
         compile: bool,
+        loss_type: str = "mse",
+        lambda_total: float = 0.2,
     ) -> None:
         super().__init__()
+        if loss_type not in VALID_LOSS_TYPES:
+            raise ValueError(
+                f"Invalid loss_type {loss_type!r}. Expected one of {VALID_LOSS_TYPES}."
+            )
         self.save_hyperparameters(logger=False, ignore=["net"])
 
         self.net = net
+        self.loss_type = loss_type
+        self.lambda_total = float(lambda_total)
         self.criterion = torch.nn.MSELoss()
 
         self.train_mae = MeanAbsoluteError()
         self.train_mse = MeanSquaredError()
-        self.train_loss = MeanSquaredError()
-        self.val_loss = MeanSquaredError()
-        self.test_loss = MeanSquaredError()
+        if self.loss_type == "mse":
+            self.train_loss: Metric = MeanSquaredError()
+            self.val_loss: Metric = MeanSquaredError()
+            self.test_loss: Metric = MeanSquaredError()
+        else:
+            self.train_loss = MeanMetric()
+            self.val_loss = MeanMetric()
+            self.test_loss = MeanMetric()
 
         self.is_multicam = hasattr(self.net, "video_list")
         if self.is_multicam:
@@ -92,6 +172,8 @@ class FusionLitModule(LightningModule):
         metrics["total_mse"] = MeanSquaredError()
         metrics["total_mape"] = CrowdTotalMAPE(as_accuracy=False)
         metrics["total_acc"] = CrowdTotalMAPE(as_accuracy=True)
+        metrics["sum_zone_mae"] = SumZoneMAE(num_cameras=self.num_cameras)
+        metrics["cancel_ratio"] = CancelRatio(num_cameras=self.num_cameras)
         metrics["seen_mae"] = MeanAbsoluteError()
         if len(self.unseen_indices) > 0:
             metrics["unseen_mae"] = MeanAbsoluteError()
@@ -131,19 +213,38 @@ class FusionLitModule(LightningModule):
             getattr(self, "test_mse", None),
         )
 
+    def _compute_loss(self, preds: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        if self.loss_type == "mse":
+            return self.criterion(preds, targets)
+        return F.l1_loss(preds, targets) + self.lambda_total * F.l1_loss(
+            preds.sum(dim=1), targets.sum(dim=1)
+        )
+
+    def _update_loss_metric(
+        self,
+        loss_metric: Metric,
+        loss: torch.Tensor,
+        preds: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> None:
+        if self.loss_type == "mse":
+            loss_metric.update(preds, targets)
+        else:
+            loss_metric.update(loss.detach(), weight=targets.shape[0])
+
     def model_step(
         self, batch: Tuple[Any, Any]
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x, y = batch
         targets = y.contiguous()
         preds = self.forward(x).contiguous()
-        loss = self.criterion(preds, targets)
+        loss = self._compute_loss(preds, targets)
         return loss, preds, targets
 
     def training_step(self, batch: Tuple[Any, Any], batch_idx: int) -> torch.Tensor:
         loss, preds, targets = self.model_step(batch)
 
-        self.train_loss(preds, targets)
+        self._update_loss_metric(self.train_loss, loss, preds, targets)
         self.train_mae(preds, targets)
         self.train_mse(preds, targets)
         self.log("train/loss", self.train_loss, on_step=False, on_epoch=True, prog_bar=True)
@@ -160,9 +261,9 @@ class FusionLitModule(LightningModule):
         single_mae: Optional[Metric],
         single_mse: Optional[Metric],
     ) -> None:
-        _, preds, targets = self.model_step(batch)
+        loss, preds, targets = self.model_step(batch)
 
-        loss_metric.update(preds, targets)
+        self._update_loss_metric(loss_metric, loss, preds, targets)
         self.log(f"{prefix}/loss", loss_metric, on_step=False, on_epoch=True, prog_bar=True)
 
         if self.is_multicam and metrics_dict is not None:
@@ -176,6 +277,8 @@ class FusionLitModule(LightningModule):
             metrics_dict["total_mse"].update(total_preds, total_targets)
             metrics_dict["total_mape"].update(total_preds, total_targets)
             metrics_dict["total_acc"].update(total_preds, total_targets)
+            metrics_dict["sum_zone_mae"].update(preds, targets)
+            metrics_dict["cancel_ratio"].update(preds, targets)
 
             if self.seen_indices:
                 seen_preds = torch.sum(preds[:, self.seen_indices], dim=1)

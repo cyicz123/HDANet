@@ -17,12 +17,12 @@ class _BaseFusionNet(nn.Module):
         self._freeze_wifi: bool = False
         self._freeze_video: bool = False
 
-    def _init_fusion_common(
+    def _init_fusion_backbones(
         self,
         video_config: Dict[str, Any],
         fusion_config: Dict[str, Any],
     ) -> None:
-        """Initialize shared fusion metadata, video backbones, and per-camera projection layers."""
+        """Initialize shared fusion metadata and video backbones without creating legacy fcvideo_list."""
         self.fusion_video_scheme = int(fusion_config.get("fusion_video_scheme", 5))
         self.video_list = list(fusion_config.get("video_indices", [3, 5, 4, 2, 1]))
         self.output_size = int(fusion_config.get("output_size", 5))
@@ -36,6 +36,13 @@ class _BaseFusionNet(nn.Module):
             log=self.log,
         )
 
+    def _init_fusion_common(
+        self,
+        video_config: Dict[str, Any],
+        fusion_config: Dict[str, Any],
+    ) -> None:
+        """Initialize shared fusion metadata, video backbones, and per-camera projection layers."""
+        self._init_fusion_backbones(video_config=video_config, fusion_config=fusion_config)
         self.fcvideo_list = nn.ModuleList(
             [nn.Linear(512, 700) for _ in range(self.fusion_video_scheme)]
         )
