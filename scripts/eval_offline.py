@@ -141,12 +141,20 @@ _KERNEL_CONTRACT_CFG_MAP = (
 )
 
 _DATA_CONTRACT_CFG_MAP = (
-    ("wifi_file", "data.wifi_file"),
-    ("causal_window_k", "data.causal_window_k"),
-    ("drop_incomplete_train_prefix", "data.drop_incomplete_train_prefix"),
-    ("max_k_ref", "data.max_k_ref"),
-    ("inherent_wifi_window_s", "data.inherent_wifi_window_s"),
-    ("split_protocol", "data.split_protocol"),
+    ("wifi_file", ("data.wifi_file",)),
+    ("causal_window_k", ("data.causal_window_k",)),
+    ("drop_incomplete_train_prefix", ("data.drop_incomplete_train_prefix",)),
+    ("max_k_ref", ("data.max_k_ref",)),
+    ("inherent_wifi_window_s", ("data.inherent_wifi_window_s",)),
+    ("split_protocol", ("data.split_protocol",)),
+    (
+        "fusion_video_scheme",
+        ("data.fusion_video_scheme", "model.net.fusion_config.fusion_video_scheme"),
+    ),
+    (
+        "video_indices",
+        ("data.video_list", "model.net.fusion_config.video_indices"),
+    ),
 )
 
 
@@ -180,6 +188,14 @@ def _values_equal(key: str, expected: Any, actual: Any) -> bool:
         if expected is None or actual is None:
             return expected == actual
         return math.isclose(float(expected), float(actual), rel_tol=1e-9, abs_tol=1e-12)
+    if key == "wifi_file":
+        return os.path.basename(str(expected)) == os.path.basename(str(actual))
+    if key in ("video_indices", "video_list"):
+        if expected is None or actual is None:
+            return expected == actual
+        return [int(x) for x in expected] == [int(x) for x in actual]
+    if key in ("causal_k", "causal_window_k", "inherent_wifi_window_s", "fusion_video_scheme"):
+        return int(expected) == int(actual)
     return expected == actual
 
 
@@ -240,18 +256,25 @@ def resolve_and_apply_fusion_ckpt_contract(
         if isinstance(d_contract, dict):
             mismatches = []
             with open_dict(cfg):
-                for c_key, cfg_key in _DATA_CONTRACT_CFG_MAP:
-                    if c_key not in d_contract:
-                        continue
-                    expected_val = d_contract[c_key]
-                    if cfg_key in explicit_keys:
-                        actual_val = OmegaConf.select(cfg, cfg_key)
-                        if not _values_equal(c_key, expected_val, actual_val):
-                            mismatches.append(
-                                f"{cfg_key}: override={actual_val!r} != ckpt={expected_val!r}"
-                            )
+                for c_key, cfg_keys in _DATA_CONTRACT_CFG_MAP:
+                    if c_key == "video_indices":
+                        raw_val = d_contract.get("video_indices", d_contract.get("video_list"))
+                        if raw_val is None:
+                            continue
+                        expected_val: Any = [int(x) for x in raw_val]
+                    elif c_key in d_contract:
+                        expected_val = d_contract[c_key]
                     else:
-                        OmegaConf.update(cfg, cfg_key, expected_val, force_add=True)
+                        continue
+                    for cfg_key in cfg_keys:
+                        if cfg_key in explicit_keys:
+                            actual_val = OmegaConf.select(cfg, cfg_key)
+                            if not _values_equal(c_key, expected_val, actual_val):
+                                mismatches.append(
+                                    f"{cfg_key}: override={actual_val!r} != ckpt={expected_val!r}"
+                                )
+                        elif OmegaConf.select(cfg, cfg_key) is not None or cfg_key.startswith("data."):
+                            OmegaConf.update(cfg, cfg_key, expected_val, force_add=True)
             if mismatches:
                 raise ValueError(
                     f"Checkpoint m02_contract data conflict for {ckpt_path}: "

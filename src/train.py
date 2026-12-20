@@ -1,11 +1,14 @@
+import inspect
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 import hydra
 import lightning as L
 import rootutils
+import torch
 from lightning import Callback, LightningDataModule, LightningModule, Trainer
 from lightning.pytorch.loggers import Logger
-from omegaconf import DictConfig
+from omegaconf import DictConfig, open_dict
 
 rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
 
@@ -23,12 +26,57 @@ from src.utils import (
 log = RankedLogger(__name__, rank_zero_only=True)
 
 
+def _is_seed_explicitly_overridden() -> bool:
+    """Return True when Hydra CLI task overrides explicitly specify ``seed`` (incl. 0 / null)."""
+    try:
+        from hydra.core.hydra_config import HydraConfig
+
+        if HydraConfig.initialized():
+            task_overrides = list(HydraConfig.get().overrides.task)
+            return any(
+                ov.startswith("seed=") or ov.startswith("+seed=") or ov.startswith("++seed=")
+                for ov in task_overrides
+            )
+    except Exception:
+        return False
+    return False
+
+
+def _read_resume_train_seed(ckpt_path: str) -> Tuple[bool, Optional[int]]:
+    """Read ``m02_contract.train_seed`` from ``ckpt_path`` without mutating RNG state."""
+    if not os.path.exists(ckpt_path):
+        return False, None
+    raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    contract = raw_ckpt.get("m02_contract") if isinstance(raw_ckpt, dict) else None
+    if isinstance(contract, dict) and "train_seed" in contract:
+        raw_seed = contract["train_seed"]
+        return True, (None if raw_seed is None else int(raw_seed))
+    return False, None
+
+
 @task_wrapper
 def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Trains the model and optionally evaluates on a testset."""
-    raw_seed = cfg.get("seed")
-    if raw_seed is not None:
-        L.seed_everything(raw_seed, workers=True)
+    ckpt_path_cfg = cfg.get("ckpt_path")
+    is_resume = ckpt_path_cfg is not None
+    seed_explicit = (not is_resume) or _is_seed_explicitly_overridden()
+
+    effective_seed_raw = cfg.get("seed")
+    if is_resume and not seed_explicit:
+        found, ckpt_seed = _read_resume_train_seed(str(ckpt_path_cfg))
+        if found:
+            effective_seed_raw = ckpt_seed
+            with open_dict(cfg):
+                cfg.seed = ckpt_seed
+
+    effective_seed: Optional[int] = (
+        None if effective_seed_raw is None else int(effective_seed_raw)
+    )
+    if effective_seed is not None:
+        L.seed_everything(effective_seed, workers=True)
+    else:
+        # Clear any stale PL_GLOBAL_SEED so unseeded runs never masquerade as default 42.
+        os.environ.pop("PL_GLOBAL_SEED", None)
 
     log.info(f"Instantiating datamodule <{cfg.data._target_}>")
     datamodule: LightningDataModule = hydra.utils.instantiate(cfg.data)
@@ -38,22 +86,10 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
 
     validate_datamodule_model_contract(datamodule, model)
 
+    # Always mark explicit=True so on_load_checkpoint never drifts train_seed away
+    # from the effective_seed that was actually applied prior to model construction.
     if hasattr(model, "set_train_seed"):
-        is_resume = cfg.get("ckpt_path") is not None
-        seed_explicit = not is_resume
-        if is_resume:
-            try:
-                from hydra.core.hydra_config import HydraConfig
-
-                if HydraConfig.initialized():
-                    task_overrides = list(HydraConfig.get().overrides.task)
-                    seed_explicit = any(
-                        ov.startswith("seed=") or ov.startswith("+seed=") or ov.startswith("++seed=")
-                        for ov in task_overrides
-                    )
-            except Exception:
-                seed_explicit = False
-        model.set_train_seed(raw_seed, explicit=seed_explicit)
+        model.set_train_seed(effective_seed, explicit=True)
 
     if hasattr(model, "set_data_contract") and hasattr(datamodule, "hparams"):
         hp = datamodule.hparams
@@ -65,6 +101,7 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
             )
             dm_k = int(getattr(hp, "causal_window_k", 1))
             drop_opt = getattr(hp, "drop_incomplete_train_prefix", None)
+            video_indices = [int(x) for x in getattr(hp, "video_list", [3, 5, 4, 2, 1])]
             model.set_data_contract(
                 {
                     "wifi_file": str(hp.wifi_file),
@@ -74,7 +111,8 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
                     "inherent_wifi_window_s": int(resolved_w),
                     "split_protocol": str(getattr(hp, "split_protocol", "legacy_swap")),
                     "fusion_video_scheme": int(getattr(hp, "fusion_video_scheme", 3)),
-                    "video_list": [int(x) for x in getattr(hp, "video_list", [3, 5, 4, 2, 1])],
+                    "video_indices": video_indices,
+                    "video_list": list(video_indices),
                 }
             )
 
@@ -102,7 +140,19 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
 
     if cfg.get("train"):
         log.info("Starting training!")
-        trainer.fit(model=model, datamodule=datamodule, ckpt_path=cfg.get("ckpt_path"))
+        fit_kwargs: Dict[str, Any] = {
+            "model": model,
+            "datamodule": datamodule,
+            "ckpt_path": cfg.get("ckpt_path"),
+        }
+        if (
+            cfg.get("ckpt_path") is not None
+            and "weights_only" in inspect.signature(trainer.fit).parameters
+        ):
+            # Trusted local Lightning checkpoints store Hydra/OmegaConf ListConfig in
+            # datamodule_hyper_parameters, which PyTorch 2.6+ rejects under weights_only=True.
+            fit_kwargs["weights_only"] = False
+        trainer.fit(**fit_kwargs)
 
     train_metrics = dict(trainer.callback_metrics)
 

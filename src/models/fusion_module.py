@@ -1,5 +1,6 @@
+import os
 from functools import partial
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 from lightning import LightningModule
@@ -36,6 +37,48 @@ class CrowdTotalMAPE(Metric):
         if self.as_accuracy:
             return 100.0 - mape
         return mape
+
+
+def verify_data_contract_match(
+    expected: Dict[str, Any],
+    actual: Dict[str, Any],
+    context: str = "",
+) -> None:
+    """Strictly verify resume/checkpoint data contracts match across protocol, WiFi, and camera order."""
+    prefix = f"{context}: " if context else ""
+    mismatches: List[str] = []
+
+    if "split_protocol" in expected and "split_protocol" in actual:
+        if str(expected["split_protocol"]) != str(actual["split_protocol"]):
+            mismatches.append(
+                f"split_protocol (ckpt={expected['split_protocol']!r}, current={actual['split_protocol']!r})"
+            )
+
+    if "wifi_file" in expected and "wifi_file" in actual:
+        exp_wf = os.path.basename(str(expected["wifi_file"]))
+        act_wf = os.path.basename(str(actual["wifi_file"]))
+        if exp_wf != act_wf:
+            mismatches.append(f"wifi_file (ckpt={exp_wf!r}, current={act_wf!r})")
+
+    for key in ("causal_window_k", "inherent_wifi_window_s", "fusion_video_scheme"):
+        if key in expected and key in actual:
+            if int(expected[key]) != int(actual[key]):
+                mismatches.append(
+                    f"{key} (ckpt={int(expected[key])!r}, current={int(actual[key])!r})"
+                )
+
+    exp_vidx = expected.get("video_indices", expected.get("video_list"))
+    act_vidx = actual.get("video_indices", actual.get("video_list"))
+    if exp_vidx is not None and act_vidx is not None:
+        exp_list = [int(x) for x in exp_vidx]
+        act_list = [int(x) for x in act_vidx]
+        if exp_list != act_list:
+            mismatches.append(f"video_indices (ckpt={exp_list!r}, current={act_list!r})")
+
+    if mismatches:
+        raise ValueError(
+            f"{prefix}data contract mismatch: " + "; ".join(mismatches)
+        )
 
 
 class FusionLitModule(LightningModule):
@@ -122,7 +165,16 @@ class FusionLitModule(LightningModule):
 
     def set_data_contract(self, data_contract: Optional[Dict[str, Any]]) -> None:
         """Record pure-primitive data contract metadata for checkpoint persistence."""
-        self._data_contract = dict(data_contract) if data_contract is not None else None
+        if data_contract is None:
+            self._data_contract = None
+            return
+        normalized = dict(data_contract)
+        vidx = normalized.get("video_indices", normalized.get("video_list"))
+        if vidx is not None:
+            vidx_list = [int(x) for x in vidx]
+            normalized["video_indices"] = vidx_list
+            normalized["video_list"] = list(vidx_list)
+        self._data_contract = normalized
 
     def build_m02_contract(self) -> Dict[str, Any]:
         """Build pure-primitive ``m02_contract`` dictionary (``weights_only=True`` safe)."""
@@ -157,8 +209,14 @@ class FusionLitModule(LightningModule):
             raw_seed = contract["train_seed"]
             self._train_seed = None if raw_seed is None else int(raw_seed)
         if "data" in contract and isinstance(contract["data"], dict):
-            if self._data_contract is None:
-                self._data_contract = dict(contract["data"])
+            if self._data_contract is not None:
+                verify_data_contract_match(
+                    contract["data"],
+                    self._data_contract,
+                    context="Lightning checkpoint m02_contract",
+                )
+            else:
+                self.set_data_contract(contract["data"])
 
     def forward(self, x: Any) -> torch.Tensor:
         return self.net(x)

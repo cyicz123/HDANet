@@ -19,6 +19,7 @@ import scipy.io as scio
 import torch
 from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
+from hydra.core.hydra_config import HydraConfig
 from omegaconf import open_dict
 from torch import nn
 
@@ -1144,3 +1145,330 @@ def test_r1_p2_1_eval_train_split_ignores_shuffle_train(tmp_path: Path) -> None:
     assert rep2["peak_lag_signal"] == -lag_s
     assert rep1["TotalMAE"] == pytest.approx(rep2["TotalMAE"], rel=1e-7, abs=1e-7)
     assert rep1["seed"] == 17
+
+
+# ---------------------------------------------------------------------------
+# 7. Codex R2 regression tests (P1-1 resume seed, P1-2 camera order & protocol)
+# ---------------------------------------------------------------------------
+def _make_r2_train_cfg(
+    data_dir: Path,
+    out_dir: Path,
+    wifi_ckpt: Path,
+    video_ckpts: List[str],
+    extra_overrides: List[str],
+    max_epochs: int = 1,
+    ckpt_path: str = None,
+    fusion_video_scheme: int = 3,
+):
+    config_dir = str(ROOT / "configs")
+    GlobalHydra.instance().clear()
+    with initialize_config_dir(version_base="1.3", config_dir=config_dir):
+        cfg = compose(
+            config_name="train.yaml",
+            return_hydra_config=True,
+            overrides=["experiment=proto_b_m02_causal", "~logger"] + extra_overrides,
+        )
+    with open_dict(cfg):
+        cfg.paths.root_dir = str(ROOT)
+        cfg.paths.output_dir = str(out_dir)
+        cfg.paths.log_dir = str(out_dir)
+        cfg.data.data_dir = str(data_dir)
+        cfg.data.batch_size = 8
+        cfg.data.num_workers = 0
+        cfg.data.causal_window_k = 5
+        cfg.data.fusion_video_scheme = int(fusion_video_scheme)
+        cfg.model.net.fusion_config.fusion_video_scheme = int(fusion_video_scheme)
+        cfg.model.net.kernel_type = "learned_signed_fir"
+        cfg.model.net.wifi_pretrain_path = str(wifi_ckpt)
+        cfg.model.net.video_config.pretrained_list = video_ckpts
+        cfg.trainer.accelerator = "cpu"
+        cfg.trainer.devices = 1
+        cfg.trainer.min_epochs = 1
+        cfg.trainer.max_epochs = max_epochs
+        cfg.trainer.limit_train_batches = 1
+        cfg.trainer.limit_val_batches = 1
+        cfg.trainer.limit_test_batches = 1
+        cfg.test = False
+        cfg.extras.print_config = False
+        cfg.extras.enforce_tags = False
+        cfg.ckpt_path = ckpt_path
+    HydraConfig().set_config(cfg)
+    return cfg
+
+
+def test_r2_p1_1_resume_effective_seed_consistency(tmp_path: Path, monkeypatch) -> None:
+    import gc
+    import os
+    import lightning as L
+    from src.train import train
+
+    data_dir, _, _ = _create_synthetic_adca_dir(
+        tmp_path, lag_s=5, write_videos=True, cameras=(3,)
+    )
+    video_ckpts = _write_fake_video_proto_b_ckpts(tmp_path / "vid_r2_s", cameras=(3,))
+    k_fir = CausalTemporalKernel(causal_k=5, kernel_type="learned_signed_fir")
+    wifi_ckpt = tmp_path / "wifi_fir_k5.pth"
+    torch.save(
+        {
+            "split_protocol": "contiguous_guard",
+            "kernel_type": "learned_signed_fir",
+            "causal_k": 5,
+            "kernel_nonneg_output": False,
+            "kernel_state_dict": k_fir.state_dict(),
+            "wifi_backbone_state_dict": DetectionLeNet(output_size=5, use_attention=True).state_dict(),
+        },
+        wifi_ckpt,
+    )
+
+    def _run_and_read_seed(out_dir: Path, overrides: List[str], max_epochs: int, ckpt_path=None):
+        cfg = _make_r2_train_cfg(
+            data_dir,
+            out_dir,
+            wifi_ckpt,
+            video_ckpts,
+            overrides,
+            max_epochs=max_epochs,
+            ckpt_path=ckpt_path,
+            fusion_video_scheme=1,
+        )
+        cfg_seed_before = cfg.seed
+        _, obj = train(cfg)
+        cfg_seed_after = cfg.seed
+        del obj
+        gc.collect()
+        ckpt = out_dir / "checkpoints" / "last.ckpt"
+        raw = torch.load(ckpt, map_location="cpu", weights_only=False)
+        saved_seed = raw["m02_contract"]["train_seed"]
+        del raw
+        gc.collect()
+        return cfg_seed_before, cfg_seed_after, saved_seed, ckpt
+
+    # Fresh run with explicit seed=77
+    _, _, s77, ckpt_77 = _run_and_read_seed(tmp_path / "run_seed77", ["seed=77"], max_epochs=1)
+    assert s77 == 77
+
+    # Resume from seed=77 ckpt WITHOUT seed override (Hydra default cfg.seed=42)
+    b, a, s_res77, ckpt_res77 = _run_and_read_seed(
+        tmp_path / "resume_seed77", [], max_epochs=2, ckpt_path=str(ckpt_77)
+    )
+    assert b == 42  # confirm default was 42 before train() resolved resume seed
+    assert a == 77
+    assert torch.initial_seed() == 77
+    assert os.environ.get("PL_GLOBAL_SEED") == "77"
+    assert s_res77 == 77
+    ckpt_res77.unlink(missing_ok=True)
+
+    # Resume from seed=77 WITH explicit seed=0 override
+    _, a0, s_res0, ckpt_res0 = _run_and_read_seed(
+        tmp_path / "resume_seed0", ["seed=0"], max_epochs=2, ckpt_path=str(ckpt_77)
+    )
+    assert a0 == 0
+    assert torch.initial_seed() == 0
+    assert os.environ.get("PL_GLOBAL_SEED") == "0"
+    assert s_res0 == 0
+    ckpt_res0.unlink(missing_ok=True)
+
+    # Spy on L.seed_everything to verify seed=None never invokes seed_everything(42)
+    seed_calls: List[Any] = []
+    real_seed_everything = L.seed_everything
+
+    def _spy_seed(seed=None, workers=False):
+        seed_calls.append(seed)
+        return real_seed_everything(seed, workers=workers)
+
+    monkeypatch.setattr(L, "seed_everything", _spy_seed)
+
+    # Fresh run with explicit seed=null
+    os.environ["PL_GLOBAL_SEED"] = "42"
+    _, _, s_none, ckpt_none = _run_and_read_seed(
+        tmp_path / "run_seed_none", ["seed=null"], max_epochs=1
+    )
+    assert seed_calls == []
+    assert "PL_GLOBAL_SEED" not in os.environ
+    assert s_none is None
+
+    # Resume from seed=None ckpt WITHOUT seed override (stale PL_GLOBAL_SEED="42" planted)
+    os.environ["PL_GLOBAL_SEED"] = "42"
+    _, a_rn, s_res_none, ckpt_res_none = _run_and_read_seed(
+        tmp_path / "resume_seed_none", [], max_epochs=2, ckpt_path=str(ckpt_none)
+    )
+    assert seed_calls == []
+    assert a_rn is None
+    assert "PL_GLOBAL_SEED" not in os.environ
+    assert s_res_none is None
+    ckpt_res_none.unlink(missing_ok=True)
+    ckpt_none.unlink(missing_ok=True)
+
+    # Resume from seed=77 WITH explicit seed=null override
+    os.environ["PL_GLOBAL_SEED"] = "42"
+    _, a_r77n, s_res77_null, ckpt_res77_null = _run_and_read_seed(
+        tmp_path / "resume_seed77_null", ["seed=null"], max_epochs=2, ckpt_path=str(ckpt_77)
+    )
+    assert seed_calls == []
+    assert a_r77n is None
+    assert "PL_GLOBAL_SEED" not in os.environ
+    assert s_res77_null is None
+    ckpt_res77_null.unlink(missing_ok=True)
+    ckpt_77.unlink(missing_ok=True)
+
+
+def test_r2_p1_2_video_indices_recovery_and_cross_protocol_resume_guard(tmp_path: Path) -> None:
+    import argparse
+    from src.train import train
+
+    data_dir, _, _ = _create_synthetic_adca_dir(
+        tmp_path, lag_s=5, write_videos=True, cameras=(2, 3, 4, 5)
+    )
+    video_ckpts = _write_fake_video_proto_b_ckpts(tmp_path / "vid_r2_c", cameras=(1, 2, 3, 4, 5))
+    k_fir = CausalTemporalKernel(causal_k=5, kernel_type="learned_signed_fir")
+    wifi_ckpt = tmp_path / "wifi_fir_k5_c.pth"
+    torch.save(
+        {
+            "split_protocol": "contiguous_guard",
+            "kernel_type": "learned_signed_fir",
+            "causal_k": 5,
+            "kernel_nonneg_output": False,
+            "kernel_state_dict": k_fir.state_dict(),
+            "wifi_backbone_state_dict": DetectionLeNet(output_size=5, use_attention=True).state_dict(),
+        },
+        wifi_ckpt,
+    )
+
+    custom_vidx = [2, 5, 4, 3, 1]
+    net_custom = CausalFusionNet(
+        wifi_config={"pretrained_path": None, "expected_split_protocol": "contiguous_guard", "freeze": True, "use_attention": True},
+        video_config={"pretrained_list": video_ckpts, "expected_split_protocol": "contiguous_guard", "freeze": True, "use_attention": True},
+        fusion_config={"fusion_video_scheme": 3, "video_indices": custom_vidx, "output_size": 5},
+        causal_k=5,
+        kernel_type="learned_signed_fir",
+        wifi_pretrain_path=str(wifi_ckpt),
+    )
+    lit_custom = FusionLitModule(net=net_custom, optimizer=None, scheduler=None, compile=False)
+    lit_custom.set_train_seed(31, explicit=True)
+    lit_custom.set_data_contract(
+        {
+            "wifi_file": BS1_NAME,
+            "causal_window_k": 5,
+            "drop_incomplete_train_prefix": True,
+            "max_k_ref": 30,
+            "inherent_wifi_window_s": 30,
+            "split_protocol": "contiguous_guard",
+            "fusion_video_scheme": 3,
+            "video_indices": custom_vidx,
+        }
+    )
+    ckpt_custom = tmp_path / "custom_vidx.ckpt"
+    payload_custom: Dict[str, Any] = {"state_dict": lit_custom.state_dict()}
+    lit_custom.on_save_checkpoint(payload_custom)
+    torch.save(payload_custom, ckpt_custom)
+    assert payload_custom["m02_contract"]["data"]["video_indices"] == custom_vidx
+
+    vid_list_ov = "model.net.video_config.pretrained_list=[" + ",".join(
+        f'"{Path(p).as_posix()}"' for p in video_ckpts
+    ) + "]"
+    base_ovs = [
+        f"data.data_dir={data_dir.as_posix()}",
+        "data.batch_size=128",
+        f"model.net.wifi_pretrain_path={wifi_ckpt.as_posix()}",
+        vid_list_ov,
+    ]
+
+    # Without explicit video_list / video_indices override, BOTH evaluators auto-restore [2, 5, 4, 3, 1]
+    rep_m02 = evaluate_fusion_ckpt_m02(
+        ckpt_path=str(ckpt_custom),
+        experiment="proto_b_m02_causal",
+        overrides=base_ovs,
+        split="test",
+        device_arg="cpu",
+    )
+    assert rep_m02["seen_cameras"] == [2, 5, 4]
+    assert rep_m02["unseen_zones"] == ["S1", "S3"]
+
+    ns_off = argparse.Namespace(
+        ckpt=str(ckpt_custom),
+        config_name="train.yaml",
+        experiment="proto_b_m02_causal",
+        override=base_ovs,
+        split="test",
+        device="cpu",
+        save_preds_npz=None,
+    )
+    rep_off = evaluate_fusion_ckpt(ns_off)
+    assert rep_off["video_list"] == custom_vidx
+    assert rep_off["seen_cameras"] == [2, 5, 4]
+    assert rep_off["unseen_zones"] == ["S1", "S3"]
+
+    # Explicit conflicting video_list / video_indices / scheme / split_protocol must be rejected
+    for bad_ov in (
+        "data.video_list=[3,5,4,2,1]",
+        "model.net.fusion_config.video_indices=[3,5,4,2,1]",
+        "data.fusion_video_scheme=2",
+        "data.split_protocol=legacy_swap",
+    ):
+        with pytest.raises(ValueError, match="m02_contract data conflict"):
+            evaluate_fusion_ckpt_m02(
+                ckpt_path=str(ckpt_custom),
+                experiment="proto_b_m02_causal",
+                overrides=base_ovs + [bad_ov],
+                split="test",
+                device_arg="cpu",
+            )
+        ns_bad = argparse.Namespace(**{**vars(ns_off), "override": base_ovs + [bad_ov]})
+        with pytest.raises(ValueError, match="m02_contract data conflict"):
+            evaluate_fusion_ckpt(ns_bad)
+
+    # Cross-protocol resume (legacy_swap ckpt -> contiguous_guard) must be rejected loudly
+    lit_legacy_proto = FusionLitModule(net=net_custom, optimizer=None, scheduler=None, compile=False)
+    lit_legacy_proto.set_train_seed(31, explicit=True)
+    lit_legacy_proto.set_data_contract(
+        {
+            "wifi_file": BS1_NAME,
+            "causal_window_k": 5,
+            "drop_incomplete_train_prefix": True,
+            "max_k_ref": 30,
+            "inherent_wifi_window_s": 30,
+            "split_protocol": "legacy_swap",
+            "fusion_video_scheme": 3,
+            "video_indices": custom_vidx,
+        }
+    )
+    ckpt_legacy_proto = tmp_path / "legacy_swap.ckpt"
+    legacy_payload: Dict[str, Any] = {
+        "state_dict": lit_legacy_proto.state_dict(),
+        "pytorch-lightning_version": "2.6.0",
+        "epoch": 0,
+        "global_step": 1,
+    }
+    lit_legacy_proto.on_save_checkpoint(legacy_payload)
+    torch.save(legacy_payload, ckpt_legacy_proto)
+
+    # Direct on_load_checkpoint guard for split_protocol and video_indices
+    with pytest.raises(ValueError, match="split_protocol"):
+        lit_custom.on_load_checkpoint(legacy_payload)
+
+    lit_diff_vidx = FusionLitModule(net=net_custom, optimizer=None, scheduler=None, compile=False)
+    lit_diff_vidx.set_data_contract(
+        {
+            "wifi_file": BS1_NAME,
+            "causal_window_k": 5,
+            "inherent_wifi_window_s": 30,
+            "split_protocol": "contiguous_guard",
+            "fusion_video_scheme": 3,
+            "video_indices": [3, 5, 4, 2, 1],
+        }
+    )
+    with pytest.raises(ValueError, match="video_indices"):
+        lit_diff_vidx.on_load_checkpoint(payload_custom)
+
+    # End-to-end src.train.train() resume guard rejects legacy_swap -> contiguous_guard
+    cfg_bad_resume = _make_r2_train_cfg(
+        data_dir,
+        tmp_path / "bad_resume_proto",
+        wifi_ckpt,
+        video_ckpts,
+        ["data.video_list=[2,5,4,3,1]", "model.net.fusion_config.video_indices=[2,5,4,3,1]"],
+        max_epochs=2,
+        ckpt_path=str(ckpt_legacy_proto),
+    )
+    with pytest.raises(ValueError, match="split_protocol"):
+        train(cfg_bad_resume)
