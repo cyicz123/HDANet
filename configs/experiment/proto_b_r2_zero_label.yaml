@@ -1,0 +1,46 @@
+# @package _global_
+
+defaults:
+  - override /data: label_budget
+  - override /model: pb_distill
+
+task_name: "proto_b_r2_zero_label"
+tags: ["proto_b", "route2", "zero_label", "mode_b"]
+test: True
+
+data:
+  split_protocol: "contiguous_guard"
+  blind_pair: [1, 2]
+  blind_label_frac: 0.0
+  sampling_mode: "contiguous_survey"
+
+model:
+  method_variant: "pb_distill"
+  lambda_distill: 0.5
+  lambda_blind: 0.0
+  lambda_mask_reg: 0.05
+  num_pseudo_blind: 1
+
+trainer:
+  min_epochs: 50
+  max_epochs: 300
+  check_val_every_n_epoch: 1
+
+callbacks:
+  model_checkpoint:
+    _target_: src.callbacks.warmup_callbacks.WarmupModelCheckpoint
+    monitor: "val/pseudo_blind_mae"
+    mode: "min"
+    save_top_k: 1
+    save_last: True
+    min_epoch: 10
+  early_stopping:
+    _target_: src.callbacks.warmup_callbacks.WarmupEarlyStopping
+    monitor: "val/pseudo_blind_mae"
+    patience: 80
+    mode: "min"
+    min_epoch: 10
+
+logger:
+  tensorboard:
+    name: "proto_b_r2_zero_label"

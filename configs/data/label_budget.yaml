@@ -1,0 +1,19 @@
+_target_: src.data.label_budget_datamodule.LabelBudgetDataModule
+data_dir: ${paths.root_dir}/data/adca
+index_file: "trainidx15rand.mat"
+wifi_file: "des_maps_wifi_fz15_sigma2_bs1_sw60.mat"
+label_file: "gt_counts.mat"
+img_dir: "imgdata"
+video_type_no: 3
+video_save_names: ["orig", "roi", "crop", "fg", "fgm"]
+split_protocol: "contiguous_guard"
+blind_pair: [1, 2]
+visible_zones: null
+blind_label_frac: 0.10
+sampling_mode: "contiguous_survey"
+survey_seed: 42
+batch_size: 64
+num_workers: 4
+pin_memory: False
+shuffle_train: True
+shuffle_seed: null

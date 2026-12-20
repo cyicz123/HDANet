@@ -1,0 +1,64 @@
+_target_: src.models.pseudoblind_module.PseudoBlindLitModule
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+
+scheduler:
+  _target_: torch.optim.lr_scheduler.SequentialLR
+  _partial_: true
+  schedulers:
+    - _target_: torch.optim.lr_scheduler.LinearLR
+      _partial_: true
+      start_factor: 0.1
+      end_factor: 1.0
+      total_iters: 5
+    - _target_: torch.optim.lr_scheduler.CosineAnnealingLR
+      _partial_: true
+      T_max: 295
+      eta_min: 1.0e-6
+  milestones: [5]
+
+method_variant: "pb_distill"
+blind_pair: ${data.blind_pair}
+visible_zones: ${data.visible_zones}
+blind_label_frac: ${data.blind_label_frac}
+sampling_mode: ${data.sampling_mode}
+split_protocol: ${data.split_protocol}
+lambda_distill: 0.5
+lambda_blind: 1.0
+lambda_mask_reg: 0.05
+num_pseudo_blind: 1
+pb_seed: ${data.survey_seed}
+compile: false
+
+net:
+  _target_: src.models.components.pseudoblind_distill.PBDistillNet
+  blind_pair: ${data.blind_pair}
+  visible_zones: ${data.visible_zones}
+  blind_label_frac: ${data.blind_label_frac}
+  method_variant: ${model.method_variant}
+  wifi_feature_dim: 64
+  context_dim: 64
+  predictor_hidden_dim: 128
+  predictor_type: "multiplicative"
+  mask_mode: "simplex"
+  spatial_size: [17, 10]
+  use_vis_residual: false
+  allow_random_video_init: false
+  wifi_config:
+    pretrained_path: null
+    pretrained_scope: null
+    expected_split_protocol: "contiguous_guard"
+  video_config:
+    pretrained_list:
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v1_proto_b.pth"
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v2_proto_b.pth"
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v3_proto_b.pth"
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v4_proto_b.pth"
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v5_proto_b.pth"
+    expected_split_protocol: "contiguous_guard"
+    use_attention: true
+    freeze: true

@@ -1,0 +1,85 @@
+# @package _global_
+
+defaults:
+  - override /data: label_budget
+  - override /model: null
+
+task_name: "proto_b_r2_wifi_only_lowlabel"
+tags: ["proto_b", "route2", "wifi_only_lowlabel"]
+test: True
+
+data:
+  split_protocol: "contiguous_guard"
+  blind_pair: [1, 2]
+  blind_label_frac: 0.10
+  sampling_mode: "contiguous_survey"
+
+model:
+  _target_: src.models.pseudoblind_module.PseudoBlindLitModule
+  optimizer:
+    _target_: torch.optim.AdamW
+    _partial_: true
+    lr: 1.0e-3
+    weight_decay: 1.0e-4
+  scheduler:
+    _target_: torch.optim.lr_scheduler.SequentialLR
+    _partial_: true
+    schedulers:
+      - _target_: torch.optim.lr_scheduler.LinearLR
+        _partial_: true
+        start_factor: 0.1
+        end_factor: 1.0
+        total_iters: 5
+      - _target_: torch.optim.lr_scheduler.CosineAnnealingLR
+        _partial_: true
+        T_max: 295
+        eta_min: 1.0e-6
+    milestones: [5]
+  method_variant: "wifi_only_lowlabel"
+  blind_pair: ${data.blind_pair}
+  visible_zones: ${data.visible_zones}
+  blind_label_frac: ${data.blind_label_frac}
+  sampling_mode: ${data.sampling_mode}
+  split_protocol: ${data.split_protocol}
+  lambda_distill: 0.0
+  lambda_blind: 1.0
+  lambda_mask_reg: 0.0
+  num_pseudo_blind: 1
+  pb_seed: ${data.survey_seed}
+  compile: false
+  net:
+    _target_: src.models.components.pseudoblind_distill.WiFiOnlyLowLabelNet
+    blind_pair: ${data.blind_pair}
+    visible_zones: ${data.visible_zones}
+    blind_label_frac: ${data.blind_label_frac}
+    wifi_feature_dim: 64
+    spatial_size: [17, 10]
+    mask_mode: "simplex"
+    wifi_config:
+      pretrained_path: null
+      pretrained_scope: null
+      expected_split_protocol: "contiguous_guard"
+
+trainer:
+  min_epochs: 50
+  max_epochs: 300
+  check_val_every_n_epoch: 1
+
+callbacks:
+  model_checkpoint:
+    _target_: src.callbacks.warmup_callbacks.WarmupModelCheckpoint
+    monitor: "val/pseudo_blind_mae"
+    mode: "min"
+    save_top_k: 1
+    save_last: True
+    min_epoch: 10
+  early_stopping:
+    _target_: src.callbacks.warmup_callbacks.WarmupEarlyStopping
+    monitor: "val/pseudo_blind_mae"
+    patience: 80
+    mode: "min"
+    min_epoch: 10
+
+logger:
+  tensorboard:
+    name: "proto_b_r2_wifi_only_lowlabel"
