@@ -22,7 +22,7 @@ import numpy as np
 import scipy.io as scio
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy import stats
-from sklearn.neighbors import KNeighborsRegressor
+from scipy.spatial.distance import cdist
 
 from src.data.fusion_datamodule import (
     BLOCK_SIZE,
@@ -55,6 +55,7 @@ __all__ = [
     "load_protocol_a_split",
     "load_real_wifi_features",
     "load_visual_features",
+    "load_visual_features_with_mode",
     "run_m14_suite",
     "run_single_experiment",
     "save_experiment_npz",
@@ -275,13 +276,17 @@ def _compute_mean_intensity_from_pt_dir(
     return np.stack(per_cam, axis=1)
 
 
-def load_visual_features(
+def load_visual_features_with_mode(
     vis_features_path: Union[str, Path],
     camera_ids: Sequence[int] = DEFAULT_CAMERA_IDS,
     total_timesteps: Optional[int] = TOTAL_TIMESTEPS,
     split_mat_path: Optional[Union[str, Path]] = None,
-) -> np.ndarray:
-    """Load or extract unsupervised visual features ``(T, 6)`` = ``[f_c, df_c]`` for V3/V4/V5."""
+) -> Tuple[np.ndarray, str]:
+    """Load or extract unsupervised visual features ``(T, 6)`` = ``[f_c, df_c]`` and resolved mode.
+
+    Returns ``(features, vis_feature_mode)`` where ``vis_feature_mode`` explicitly distinguishes
+    foreground-mask pixel fraction vs. ``crop_video*.pt`` frame mean intensity vs. pre-extracted inputs.
+    """
     path = Path(vis_features_path)
     if not path.exists():
         raise FileNotFoundError(f"Visual features path not found: {path}")
@@ -302,20 +307,51 @@ def load_visual_features(
                     arr = npz[npz.files[0]]
         else:
             raise ValueError(f"Unsupported visual features file format: {path}")
-        return _ensure_vis_6d(arr, total_timesteps=total_timesteps)
+        feats = _ensure_vis_6d(arr, total_timesteps=total_timesteps)
+        mode = (
+            "preextracted_fg_frac_and_diff1"
+            if np.asarray(arr).ndim == 2 and np.asarray(arr).shape[1] == 6
+            else "preextracted_fg_frac_plus_computed_diff1"
+        )
+        return feats, mode
 
-    # Directory input: check 5-foregroundmask/ first, then direct mask dir, then crop_video*.pt
+    # Directory input: check 5-foregroundmask/ first, then crop_video*.pt, then direct mask dir
     fg_subdir = path / "5-foregroundmask"
     if fg_subdir.is_dir():
         f_3d = _compute_fg_fraction_from_dir(fg_subdir, camera_ids)
-        return _ensure_vis_6d(f_3d, total_timesteps=total_timesteps)
+        return (
+            _ensure_vis_6d(f_3d, total_timesteps=total_timesteps),
+            "foreground_mask_pixel_fraction_plus_diff1",
+        )
 
     if any(path.glob("crop_video*.pt")):
         f_3d = _compute_mean_intensity_from_pt_dir(path, camera_ids, split_mat_path=split_mat_path)
-        return _ensure_vis_6d(f_3d, total_timesteps=total_timesteps)
+        return (
+            _ensure_vis_6d(f_3d, total_timesteps=total_timesteps),
+            "crop_video_mean_intensity_plus_diff1",
+        )
 
     f_3d = _compute_fg_fraction_from_dir(path, camera_ids)
-    return _ensure_vis_6d(f_3d, total_timesteps=total_timesteps)
+    return (
+        _ensure_vis_6d(f_3d, total_timesteps=total_timesteps),
+        "foreground_mask_pixel_fraction_plus_diff1",
+    )
+
+
+def load_visual_features(
+    vis_features_path: Union[str, Path],
+    camera_ids: Sequence[int] = DEFAULT_CAMERA_IDS,
+    total_timesteps: Optional[int] = TOTAL_TIMESTEPS,
+    split_mat_path: Optional[Union[str, Path]] = None,
+) -> np.ndarray:
+    """Load or extract unsupervised visual features ``(T, 6)`` = ``[f_c, df_c]`` for V3/V4/V5."""
+    feats, _mode = load_visual_features_with_mode(
+        vis_features_path,
+        camera_ids=camera_ids,
+        total_timesteps=total_timesteps,
+        split_mat_path=split_mat_path,
+    )
+    return feats
 
 
 def load_real_wifi_features(
@@ -631,15 +667,16 @@ def _fit_predict_knn_5zone(
     x_test: np.ndarray,
     k_neighbors: int,
 ) -> np.ndarray:
-    reg = KNeighborsRegressor(
-        n_neighbors=int(k_neighbors),
-        weights="uniform",
-        metric="euclidean",
-        algorithm="brute",
-    )
-    reg.fit(x_train, y_train_5)
-    preds = reg.predict(x_test)
-    return np.asarray(preds, dtype=np.float64)
+    """Exact pure-NumPy/SciPy uniform Euclidean k-NN regressor with stable tie-breaking."""
+    x_tr = np.asarray(x_train, dtype=np.float64)
+    x_te = np.asarray(x_test, dtype=np.float64)
+    y_tr = np.asarray(y_train_5, dtype=np.float64)
+    k = int(k_neighbors)
+    if k < 1 or k > len(x_tr):
+        raise ValueError(f"k_neighbors must be in [1, {len(x_tr)}], got {k_neighbors}")
+    dists = cdist(x_te, x_tr, metric="euclidean")
+    nn_idx = np.argsort(dists, axis=1, kind="mergesort")[:, :k]
+    return np.mean(y_tr[nn_idx], axis=1, dtype=np.float64)
 
 
 def _eval_targets(preds_5: np.ndarray, targets_5: np.ndarray) -> Dict[str, Any]:
@@ -944,7 +981,7 @@ def run_m14_suite(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     gt_counts_6 = load_gt_counts(gt_path, total_timesteps=total_timesteps)
-    vis_features_6 = load_visual_features(
+    vis_features_6, vis_feature_mode = load_visual_features_with_mode(
         vis_features_path,
         camera_ids=camera_ids,
         total_timesteps=total_timesteps,
@@ -1039,6 +1076,7 @@ def run_m14_suite(
                 "test": list(PROTOCOL_B_TEST_BLOCKS),
                 "guard": list(PROTOCOL_B_GUARD_BLOCKS),
             },
+            "vis_feature_mode": vis_feature_mode,
             "visual_diff_note": (
                 "First-order causal backward difference df_c(t) = f_c(t) - f_c(t-1), "
                 "df_c(0) = 0.0; standardized strictly using train_idx mean/std."

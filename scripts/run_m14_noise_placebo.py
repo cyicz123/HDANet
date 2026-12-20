@@ -121,6 +121,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "git_commit": result["git_commit"],
         "split_protocol": result["split_protocol"],
         "evaluation_type": result["evaluation_type"],
+        "vis_feature_mode": result["config"]["vis_feature_mode"],
         "experiments": {
             name: {
                 "split_protocol": exp["split_protocol"],

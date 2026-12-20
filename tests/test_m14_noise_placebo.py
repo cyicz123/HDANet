@@ -11,7 +11,6 @@ import h5py
 import numpy as np
 import pytest
 import scipy.io as scio
-from sklearn.neighbors import KNeighborsRegressor
 
 from src.data.fusion_datamodule import (
     BLOCK_SIZE,
@@ -22,6 +21,7 @@ from src.data.fusion_datamodule import (
     load_split_indices,
 )
 from src.pilots.m14_noise_placebo import (
+    _fit_predict_knn_5zone,
     compute_shared_second_stats,
     compute_verdict,
     generate_paired_noise_streams,
@@ -29,6 +29,7 @@ from src.pilots.m14_noise_placebo import (
     load_gt_counts,
     load_real_wifi_features,
     load_visual_features,
+    load_visual_features_with_mode,
     run_m14_suite,
     run_single_experiment,
     standardize_by_train,
@@ -316,16 +317,47 @@ def test_reproducibility_label_independence_and_knn_commutativity(tmp_path: Path
         assert np.array_equal(za["preds"], zb["preds"])
         assert np.array_equal(za["preds_indep"], zb["preds_indep"])
 
-    # Verify linear commutativity: sum of 5-zone 5-NN preds == scalar 5-NN preds on S1+S2 and Total
+    # Verify pure-NumPy/SciPy 5-NN matches brute-force reference & linear commutativity holds
     vis_tr_std, vis_te_std = standardize_by_train(vis_6[tr_idx], vis_6[te_idx])
-    reg_5 = KNeighborsRegressor(n_neighbors=5, weights="uniform", metric="euclidean", algorithm="brute")
-    reg_s12 = KNeighborsRegressor(n_neighbors=5, weights="uniform", metric="euclidean", algorithm="brute")
-    reg_tot = KNeighborsRegressor(n_neighbors=5, weights="uniform", metric="euclidean", algorithm="brute")
-    p_5 = reg_5.fit(vis_tr_std, gt_6[tr_idx, :5]).predict(vis_te_std)
-    p_s12 = reg_s12.fit(vis_tr_std, gt_6[tr_idx, 0] + gt_6[tr_idx, 1]).predict(vis_te_std)
-    p_tot = reg_tot.fit(vis_tr_std, gt_6[tr_idx, 5]).predict(vis_te_std)
+    p_5 = _fit_predict_knn_5zone(vis_tr_std, gt_6[tr_idx, :5], vis_te_std, k_neighbors=5)
+    p_s12 = _fit_predict_knn_5zone(
+        vis_tr_std, (gt_6[tr_idx, 0] + gt_6[tr_idx, 1])[:, None], vis_te_std, k_neighbors=5
+    ).squeeze(1)
+    p_tot = _fit_predict_knn_5zone(vis_tr_std, gt_6[tr_idx, 5:6], vis_te_std, k_neighbors=5).squeeze(1)
     np.testing.assert_allclose(p_5[:, 0] + p_5[:, 1], p_s12, atol=1e-12, rtol=1e-12)
     np.testing.assert_allclose(p_5.sum(axis=1), p_tot, atol=1e-12, rtol=1e-12)
+
+    # Brute-force reference check on a small slice (including explicit distance ties)
+    rng_bf = np.random.default_rng(99)
+    x_tr_bf = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [5.0, 5.0]])
+    y_tr_bf = rng_bf.integers(0, 10, size=(6, 5)).astype(np.float64)
+    x_te_bf = np.array([[0.0, 0.0], [0.5, 0.5], [4.0, 4.0]])
+    dists_bf = np.sqrt(np.sum((x_te_bf[:, None, :] - x_tr_bf[None, :, :]) ** 2, axis=-1))
+    nn_bf = np.argsort(dists_bf, axis=1, kind="mergesort")[:, :5]
+    expected_bf = np.mean(y_tr_bf[nn_bf], axis=1)
+    actual_bf = _fit_predict_knn_5zone(x_tr_bf, y_tr_bf, x_te_bf, k_neighbors=5)
+    np.testing.assert_allclose(actual_bf, expected_bf, atol=1e-12, rtol=1e-12)
+
+    # Audit AST of M14 module and CLI script to guarantee zero sklearn imports anywhere
+    import ast
+
+    allowed_third_party = {"h5py", "numpy", "scipy", "torch", "PIL", "src"}
+    for src_file in (REPO_ROOT / "src" / "pilots" / "m14_noise_placebo.py", CLI_SCRIPT):
+        tree = ast.parse(src_file.read_text(encoding="utf-8"), filename=str(src_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    assert top != "sklearn", f"Unexpected sklearn import in {src_file}"
+                    assert top in sys.stdlib_module_names or top in allowed_third_party, (
+                        f"Undeclared import '{top}' in {src_file}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".")[0]
+                assert top != "sklearn", f"Unexpected sklearn import in {src_file}"
+                assert top in sys.stdlib_module_names or top in allowed_third_party, (
+                    f"Undeclared import '{top}' in {src_file}"
+                )
 
     # Degenerate all-zero Wilcoxon must not crash
     zero_summary = summarize_paired_deltas(np.ones(10), np.ones(10))
@@ -379,6 +411,8 @@ def test_end_to_end_cli_and_output_contract(tmp_path: Path) -> None:
     assert len(data["git_commit"]) == 40
     assert data["seed"] == 0
     assert data["seeds"] == [0, 1, 2, 3, 4, 5]
+    assert data["config"]["vis_feature_mode"] == "preextracted_fg_frac_plus_computed_diff1"
+    assert stdout_summary["vis_feature_mode"] == "preextracted_fg_frac_plus_computed_diff1"
     assert set(data["experiments"].keys()) == {"proto_a_k60", "proto_b_k60", "proto_a_k1"}
     assert data["verdict"]["level"] in ("GREEN", "YELLOW", "RED")
 
@@ -478,14 +512,55 @@ def test_end_to_end_cli_and_output_contract(tmp_path: Path) -> None:
 
 def test_visual_features_from_foreground_mask_dir(tmp_path: Path) -> None:
     fg_dir = tmp_path / "5-foregroundmask"
-    for cam in (3, 4, 5):
+    expected_f = np.empty((TOTAL_TIMESTEPS, 3), dtype=np.float64)
+    for col, cam in enumerate((3, 4, 5)):
         cam_dir = fg_dir / f"video{cam}"
         cam_dir.mkdir(parents=True)
         masks = np.zeros((TOTAL_TIMESTEPS, 4, 4), dtype=np.uint8)
-        masks[:, :cam % 4, :] = 255
+        for t in range(TOTAL_TIMESTEPS):
+            n_on = (t + cam) % 16
+            masks.reshape(TOTAL_TIMESTEPS, -1)[t, :n_on] = 255
+            expected_f[t, col] = n_on / 16.0
         np.save(str(cam_dir / "masks.npy"), masks)
 
-    feats = load_visual_features(fg_dir)
+    expected_df = np.zeros_like(expected_f)
+    expected_df[1:] = expected_f[1:] - expected_f[:-1]
+
+    feats, mode = load_visual_features_with_mode(tmp_path)
+    assert mode == "foreground_mask_pixel_fraction_plus_diff1"
     assert feats.shape == (TOTAL_TIMESTEPS, 6)
-    # Constant fraction per frame -> causal diff1 must be identically 0.0
-    np.testing.assert_allclose(feats[:, 3:], 0.0, atol=1e-12)
+    np.testing.assert_allclose(feats[:, :3], expected_f, atol=1e-12)
+    np.testing.assert_allclose(feats[:, 3:], expected_df, atol=1e-12)
+    assert np.array_equal(load_visual_features(tmp_path), feats)
+
+
+def test_visual_features_from_crop_video_pt_dir(tmp_path: Path) -> None:
+    import torch
+
+    train_blocks = list(range(1, NUM_BLOCKS, 2))
+    test_blocks = list(range(0, NUM_BLOCKS, 2))
+    tr_idx, te_idx = _make_15v15_block_split(train_blocks, test_blocks)
+    split_path = tmp_path / "trainidx15rand.mat"
+    _write_split_mat_v73(split_path, tr_idx, te_idx)
+
+    pt_dir = tmp_path / "imgdata"
+    pt_dir.mkdir(parents=True)
+    expected_f = np.empty((TOTAL_TIMESTEPS, 3), dtype=np.float64)
+    t_vals = np.linspace(0.0, 1.0, TOTAL_TIMESTEPS, dtype=np.float32)
+    for col, cam in enumerate((3, 4, 5)):
+        full = np.empty((TOTAL_TIMESTEPS, 3, 2, 4), dtype=np.float32)
+        for t in range(TOTAL_TIMESTEPS):
+            val = float(t_vals[t] + 0.1 * cam)
+            full[t] = val
+            expected_f[t, col] = val
+        torch.save(torch.from_numpy(full[tr_idx]), pt_dir / f"crop_video{cam}_80x160_train.pt")
+        torch.save(torch.from_numpy(full[te_idx]), pt_dir / f"crop_video{cam}_80x160_test.pt")
+
+    expected_df = np.zeros_like(expected_f)
+    expected_df[1:] = expected_f[1:] - expected_f[:-1]
+
+    feats, mode = load_visual_features_with_mode(pt_dir, split_mat_path=split_path)
+    assert mode == "crop_video_mean_intensity_plus_diff1"
+    assert feats.shape == (TOTAL_TIMESTEPS, 6)
+    np.testing.assert_allclose(feats[:, :3], expected_f, atol=1e-6)
+    np.testing.assert_allclose(feats[:, 3:], expected_df, atol=1e-6)
