@@ -16,11 +16,11 @@ rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
 
 from src.data.causal_wifi_datamodule import (
     CausalWifiDataset,
-    DEFAULT_INHERENT_WIFI_WINDOW_S,
     DEFAULT_MAX_K_REF,
     assert_causal_splits_disjoint,
     compute_indices_sha256,
     filter_causal_train_indices,
+    resolve_inherent_wifi_window_s,
 )
 from src.data.fusion_datamodule import (
     get_protocol_b_splits,
@@ -309,10 +309,11 @@ def main() -> None:
     parser.add_argument(
         "--inherent-wifi-window-s",
         type=int,
-        default=DEFAULT_INHERENT_WIFI_WINDOW_S,
+        default=None,
         help=(
             "Inherent sliding window duration (s) of the WiFi input map for cross-split "
-            "zero-overlap checking (30 for bs1.mat ~30s window; 60 for sw60.mat)."
+            "zero-overlap checking. Defaults to None (auto-inferred from --wifi-file: "
+            "sw<N> -> N such as sw60 -> 60, bs1 -> 30; conflicts raise ValueError)."
         ),
     )
     parser.add_argument(
@@ -376,6 +377,9 @@ def main() -> None:
     }
 
     if args.modality in ("wifi", "all"):
+        resolved_inherent_w = resolve_inherent_wifi_window_s(
+            args.wifi_file, args.inherent_wifi_window_s
+        )
         tr_idx_wifi = filter_causal_train_indices(
             tr_idx,
             causal_window_k=args.causal_k,
@@ -387,7 +391,7 @@ def main() -> None:
             va_idx,
             te_idx,
             causal_window_k=args.causal_k,
-            inherent_wifi_window_s=args.inherent_wifi_window_s,
+            inherent_wifi_window_s=resolved_inherent_w,
             split_protocol="contiguous_guard",
         )
         wifi_all = load_wifi_array(os.path.join(args.data_dir, args.wifi_file))
@@ -404,7 +408,7 @@ def main() -> None:
             "exp_tau": float(args.exp_tau) if args.kernel_type == "fixed_trunc_exp" else None,
             "max_k_ref": int(args.max_k_ref),
             "drop_incomplete_train_prefix": bool(effective_drop_prefix),
-            "inherent_wifi_window_s": int(args.inherent_wifi_window_s),
+            "inherent_wifi_window_s": int(resolved_inherent_w),
             "kernel_nonneg_output": bool(args.kernel_nonneg_output),
             "kernel_weight_decay": float(args.kernel_weight_decay),
             "kernel_init_mode": str(args.kernel_init_mode),

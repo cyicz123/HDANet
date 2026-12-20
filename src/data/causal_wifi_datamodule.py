@@ -22,6 +22,7 @@ Important empirical note (Block 0 data audit):
 
 import hashlib
 import os
+import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -42,6 +43,57 @@ PROTOCOL_B_MAX_CAUSAL_K = 46
 DEFAULT_INHERENT_WIFI_WINDOW_S = 30
 DEFAULT_MAX_K_REF = 30
 DEFAULT_BS1_WIFI_FILE = "des_maps_wifi_fz15_sigma2_bs1.mat"
+
+_SW_WINDOW_RE = re.compile(r"(?:^|[^a-z0-9])sw(\d+)(?:[^a-z0-9]|$)")
+_BS1_MARKER_RE = re.compile(r"(?:^|[^a-z0-9])bs1(?:[^a-z0-9]|$)")
+
+
+def infer_inherent_wifi_window_s(wifi_file: str) -> Optional[int]:
+    """Infer inherent sliding window duration (s) from WiFi filename basename, or ``None``.
+
+    Rules (case-insensitive on basename without extension):
+      - ``sw<N>`` token (e.g. ``des_maps_wifi_fz15_sigma2_bs1_sw60.mat``) -> ``N`` (``60``).
+      - ``bs1`` token without ``sw<N>`` (e.g. ``des_maps_wifi_fz15_sigma2_bs1.mat``) -> ``30``.
+      - Any other filename without ``sw<N>`` / ``bs1`` markers -> ``None`` (unknown).
+    """
+    stem = os.path.splitext(os.path.basename(str(wifi_file)))[0].lower()
+    m_sw = _SW_WINDOW_RE.search(stem)
+    if m_sw:
+        inferred = int(m_sw.group(1))
+        if inferred < 1:
+            raise ValueError(
+                f"Invalid sliding window token sw{m_sw.group(1)} in wifi_file {wifi_file!r}."
+            )
+        return inferred
+    if _BS1_MARKER_RE.search(stem):
+        return DEFAULT_INHERENT_WIFI_WINDOW_S
+    return None
+
+
+def resolve_inherent_wifi_window_s(
+    wifi_file: str,
+    inherent_wifi_window_s: Optional[int] = None,
+) -> int:
+    """Resolve effective inherent WiFi sliding window (s) and reject conflicting overrides.
+
+    When ``inherent_wifi_window_s`` is ``None``, infers from ``wifi_file`` (defaulting to
+    ``30`` only when the filename carries no recognized ``sw<N>`` or ``bs1`` marker).
+    When an explicit integer is passed and disagrees with a known filename marker
+    (e.g. passing ``30`` for ``*_sw60.mat`` or ``60`` for ``*_bs1.mat``), raises
+    ``ValueError`` immediately.
+    """
+    inferred = infer_inherent_wifi_window_s(wifi_file)
+    if inherent_wifi_window_s is None:
+        return inferred if inferred is not None else DEFAULT_INHERENT_WIFI_WINDOW_S
+
+    explicit = validate_positive_int(inherent_wifi_window_s, "inherent_wifi_window_s")
+    if inferred is not None and explicit != inferred:
+        raise ValueError(
+            f"Conflicting inherent_wifi_window_s={explicit} for wifi_file {wifi_file!r}: "
+            f"filename implies inherent sliding window {inferred}s. "
+            f"Refusing to override a known WiFi window duration."
+        )
+    return explicit
 
 
 def compute_indices_sha256(indices: Sequence[int]) -> str:
@@ -341,7 +393,7 @@ class CausalWifiDataModule(LightningDataModule):
         causal_window_k: int = 1,
         drop_incomplete_train_prefix: bool = True,
         max_k_ref: int = DEFAULT_MAX_K_REF,
-        inherent_wifi_window_s: int = DEFAULT_INHERENT_WIFI_WINDOW_S,
+        inherent_wifi_window_s: Optional[int] = None,
         split_protocol: str = "contiguous_guard",
         batch_size: int = 128,
         num_workers: int = 0,
@@ -356,8 +408,9 @@ class CausalWifiDataModule(LightningDataModule):
             )
         validate_causal_window_k(causal_window_k)
         validate_positive_int(max_k_ref, "max_k_ref")
-        validate_positive_int(inherent_wifi_window_s, "inherent_wifi_window_s")
+        resolved_inherent_w = resolve_inherent_wifi_window_s(wifi_file, inherent_wifi_window_s)
         self.save_hyperparameters(logger=False)
+        self.resolved_inherent_wifi_window_s = resolved_inherent_w
 
         self.data_train: Optional[CausalWifiDataset] = None
         self.data_val: Optional[CausalWifiDataset] = None
@@ -385,12 +438,16 @@ class CausalWifiDataModule(LightningDataModule):
             drop_incomplete_train_prefix=bool(self.hparams.drop_incomplete_train_prefix),
             max_k_ref=int(self.hparams.max_k_ref),
         )
+        resolved_inherent_w = resolve_inherent_wifi_window_s(
+            self.hparams.wifi_file, self.hparams.inherent_wifi_window_s
+        )
+        self.resolved_inherent_wifi_window_s = resolved_inherent_w
         self.overlap_report = assert_causal_splits_disjoint(
             tr_idx,
             va_idx,
             te_idx,
             causal_window_k=int(self.hparams.causal_window_k),
-            inherent_wifi_window_s=int(self.hparams.inherent_wifi_window_s),
+            inherent_wifi_window_s=resolved_inherent_w,
             split_protocol=str(self.hparams.split_protocol),
         )
 

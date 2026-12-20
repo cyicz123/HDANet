@@ -53,6 +53,9 @@ class FusionLitModule(LightningModule):
 
         self.net = net
         self.criterion = torch.nn.MSELoss()
+        self._train_seed: Optional[int] = None
+        self._train_seed_explicit: bool = False
+        self._data_contract: Optional[Dict[str, Any]] = None
 
         self.train_mae = MeanAbsoluteError()
         self.train_mse = MeanSquaredError()
@@ -111,6 +114,51 @@ class FusionLitModule(LightningModule):
         elif single_mae is not None and single_mse is not None:
             single_mae.reset()
             single_mse.reset()
+
+    def set_train_seed(self, seed: Optional[int], explicit: bool = True) -> None:
+        """Record the active training seed for checkpoint persistence (respecting resume overrides)."""
+        self._train_seed = None if seed is None else int(seed)
+        self._train_seed_explicit = bool(explicit)
+
+    def set_data_contract(self, data_contract: Optional[Dict[str, Any]]) -> None:
+        """Record pure-primitive data contract metadata for checkpoint persistence."""
+        self._data_contract = dict(data_contract) if data_contract is not None else None
+
+    def build_m02_contract(self) -> Dict[str, Any]:
+        """Build pure-primitive ``m02_contract`` dictionary (``weights_only=True`` safe)."""
+        contract: Dict[str, Any] = {"train_seed": self._train_seed}
+        if self.net is not None and hasattr(self.net, "causal_kernel"):
+            k_contract = dict(self.net.export_kernel_contract())
+            k_contract["freeze_kernel"] = bool(getattr(self.net, "_freeze_kernel", True))
+            contract["kernel"] = k_contract
+        if self._data_contract is not None:
+            contract["data"] = dict(self._data_contract)
+        return contract
+
+    def on_save_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
+        checkpoint["m02_contract"] = self.build_m02_contract()
+
+    def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
+        contract = checkpoint.get("m02_contract")
+        if not isinstance(contract, dict):
+            return
+        if "kernel" in contract and isinstance(contract["kernel"], dict):
+            if self.net is not None and hasattr(self.net, "causal_kernel"):
+                from src.models.components.causal_temporal_kernel import (
+                    verify_kernel_contract_match,
+                )
+
+                verify_kernel_contract_match(
+                    contract["kernel"],
+                    self.net.export_kernel_contract(),
+                    context="Lightning checkpoint m02_contract",
+                )
+        if "train_seed" in contract and not self._train_seed_explicit:
+            raw_seed = contract["train_seed"]
+            self._train_seed = None if raw_seed is None else int(raw_seed)
+        if "data" in contract and isinstance(contract["data"], dict):
+            if self._data_contract is None:
+                self._data_contract = dict(contract["data"])
 
     def forward(self, x: Any) -> torch.Tensor:
         return self.net(x)

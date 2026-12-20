@@ -1,8 +1,9 @@
 import argparse
 import json
+import math
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import hydra
 import numpy as np
@@ -11,7 +12,7 @@ import scipy.io as scio
 import torch
 from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
-from omegaconf import open_dict
+from omegaconf import OmegaConf, open_dict
 from torch.utils.data import DataLoader
 
 rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
@@ -128,6 +129,138 @@ def compute_crowd_metrics(
     }
 
 
+_KERNEL_CONTRACT_CFG_MAP = (
+    ("kernel_type", "model.net.kernel_type"),
+    ("causal_k", "model.net.causal_k"),
+    ("exp_tau", "model.net.exp_tau"),
+    ("use_scale", "model.net.use_scale"),
+    ("use_bias", "model.net.use_bias"),
+    ("init_mode", "model.net.init_mode"),
+    ("nonneg_output", "model.net.kernel_nonneg_output"),
+    ("dw_hidden_channels", "model.net.dw_hidden_channels"),
+)
+
+_DATA_CONTRACT_CFG_MAP = (
+    ("wifi_file", "data.wifi_file"),
+    ("causal_window_k", "data.causal_window_k"),
+    ("drop_incomplete_train_prefix", "data.drop_incomplete_train_prefix"),
+    ("max_k_ref", "data.max_k_ref"),
+    ("inherent_wifi_window_s", "data.inherent_wifi_window_s"),
+    ("split_protocol", "data.split_protocol"),
+)
+
+
+def _extract_override_keys(overrides: Sequence[str]) -> Set[str]:
+    keys: Set[str] = set()
+    for ov in overrides:
+        item = str(ov).strip()
+        if not item:
+            continue
+        if item.startswith("~"):
+            keys.add(item[1:].split("=", 1)[0])
+        else:
+            keys.add(item.lstrip("+").split("=", 1)[0])
+    return keys
+
+
+def _load_sibling_hydra_config(ckpt_path: str) -> Optional[Any]:
+    p = Path(ckpt_path).resolve()
+    candidates = [
+        p.parent.parent / ".hydra" / "config.yaml",
+        p.parent / ".hydra" / "config.yaml",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return OmegaConf.load(str(cand))
+    return None
+
+
+def _values_equal(key: str, expected: Any, actual: Any) -> bool:
+    if key == "exp_tau":
+        if expected is None or actual is None:
+            return expected == actual
+        return math.isclose(float(expected), float(actual), rel_tol=1e-9, abs_tol=1e-12)
+    return expected == actual
+
+
+def resolve_and_apply_fusion_ckpt_contract(
+    ckpt_path: str,
+    cfg: Any,
+    overrides: Sequence[str],
+) -> Tuple[Any, Optional[int], Optional[Dict[str, Any]]]:
+    """Load fusion checkpoint, enforce ``m02_contract`` against explicit overrides, and resolve seed.
+
+    Returns ``(raw_ckpt, resolved_seed, contract)``.
+    ``resolved_seed`` is strictly taken from ``ckpt['m02_contract']['train_seed']`` (preserving
+    explicit ``None``), falling back to sibling ``.hydra/config.yaml`` if absent, and ``None``
+    otherwise — never fabricating Hydra's default ``42``.
+    """
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    contract = ckpt.get("m02_contract") if isinstance(ckpt, dict) else None
+    sibling_cfg = _load_sibling_hydra_config(ckpt_path)
+
+    if isinstance(contract, dict) and "train_seed" in contract:
+        raw_seed = contract["train_seed"]
+        resolved_seed: Optional[int] = None if raw_seed is None else int(raw_seed)
+    elif sibling_cfg is not None and "seed" in sibling_cfg:
+        raw_seed = sibling_cfg.get("seed")
+        resolved_seed = None if raw_seed is None else int(raw_seed)
+    else:
+        resolved_seed = None
+
+    explicit_keys = _extract_override_keys(overrides)
+
+    if isinstance(contract, dict):
+        k_contract = contract.get("kernel")
+        if isinstance(k_contract, dict) and OmegaConf.select(cfg, "model.net.kernel_type") is not None:
+            eff_ktype = k_contract.get("kernel_type")
+            mismatches: List[str] = []
+            with open_dict(cfg):
+                for c_key, cfg_key in _KERNEL_CONTRACT_CFG_MAP:
+                    if c_key not in k_contract:
+                        continue
+                    if c_key == "exp_tau" and eff_ktype != "fixed_trunc_exp":
+                        continue
+                    expected_val = k_contract[c_key]
+                    if cfg_key in explicit_keys:
+                        actual_val = OmegaConf.select(cfg, cfg_key)
+                        if not _values_equal(c_key, expected_val, actual_val):
+                            mismatches.append(
+                                f"{cfg_key}: override={actual_val!r} != ckpt={expected_val!r}"
+                            )
+                    else:
+                        OmegaConf.update(cfg, cfg_key, expected_val, force_add=True)
+            if mismatches:
+                raise ValueError(
+                    f"Checkpoint m02_contract kernel conflict for {ckpt_path}: "
+                    + "; ".join(mismatches)
+                )
+
+        d_contract = contract.get("data")
+        if isinstance(d_contract, dict):
+            mismatches = []
+            with open_dict(cfg):
+                for c_key, cfg_key in _DATA_CONTRACT_CFG_MAP:
+                    if c_key not in d_contract:
+                        continue
+                    expected_val = d_contract[c_key]
+                    if cfg_key in explicit_keys:
+                        actual_val = OmegaConf.select(cfg, cfg_key)
+                        if not _values_equal(c_key, expected_val, actual_val):
+                            mismatches.append(
+                                f"{cfg_key}: override={actual_val!r} != ckpt={expected_val!r}"
+                            )
+                    else:
+                        OmegaConf.update(cfg, cfg_key, expected_val, force_add=True)
+            if mismatches:
+                raise ValueError(
+                    f"Checkpoint m02_contract data conflict for {ckpt_path}: "
+                    + "; ".join(mismatches)
+                )
+
+    return ckpt, resolved_seed, contract if isinstance(contract, dict) else None
+
+
 @torch.no_grad()
 def evaluate_fusion_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
     project_root = rootutils.find_root(indicator=".project-root")
@@ -145,11 +278,16 @@ def evaluate_fusion_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
         cfg.data.num_workers = 0
         cfg.data.pin_memory = False
 
+    ckpt, resolved_seed, _ = resolve_and_apply_fusion_ckpt_contract(
+        ckpt_path=args.ckpt,
+        cfg=cfg,
+        overrides=list(args.override or []),
+    )
+
     datamodule: FusionDataModule = hydra.utils.instantiate(cfg.data)
     model = hydra.utils.instantiate(cfg.model)
     validate_datamodule_model_contract(datamodule, model)
 
-    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     state_dict = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
     model.load_state_dict(state_dict, strict=True)
 
@@ -210,7 +348,7 @@ def evaluate_fusion_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
         "split": args.split,
         "fusion_video_scheme": int(datamodule.hparams.fusion_video_scheme),
         "video_list": [int(x) for x in datamodule.hparams.video_list],
-        "seed": cfg.get("seed"),
+        "seed": resolved_seed,
         **computed,
     }
     if hasattr(model.net, "causal_kernel"):

@@ -297,7 +297,7 @@ class FusionDataModule(LightningDataModule):
         causal_window_k: int = 1,
         drop_incomplete_train_prefix: Optional[bool] = None,
         max_k_ref: int = 30,
-        inherent_wifi_window_s: int = 30,
+        inherent_wifi_window_s: Optional[int] = None,
     ) -> None:
         super().__init__()
         if split_protocol not in VALID_SPLIT_PROTOCOLS:
@@ -305,14 +305,16 @@ class FusionDataModule(LightningDataModule):
                 f"Invalid split_protocol '{split_protocol}'. Expected one of {VALID_SPLIT_PROTOCOLS}."
             )
         from src.data.causal_wifi_datamodule import (
+            resolve_inherent_wifi_window_s,
             validate_causal_window_k,
             validate_positive_int,
         )
 
         validate_causal_window_k(causal_window_k)
         validate_positive_int(max_k_ref, "max_k_ref")
-        validate_positive_int(inherent_wifi_window_s, "inherent_wifi_window_s")
+        resolved_inherent_w = resolve_inherent_wifi_window_s(wifi_file, inherent_wifi_window_s)
         self.save_hyperparameters(logger=False)
+        self.resolved_inherent_wifi_window_s = resolved_inherent_w
 
         self.data_train: Optional[Dataset] = None
         self.data_val: Optional[Dataset] = None
@@ -351,11 +353,16 @@ class FusionDataModule(LightningDataModule):
         wifi_all = load_wifi_array(wifi_path)
         labels_all = load_labels_array(label_path)
 
+        from src.data.causal_wifi_datamodule import resolve_inherent_wifi_window_s
+
         causal_k = int(self.hparams.causal_window_k)
         drop_prefix_opt = self.hparams.drop_incomplete_train_prefix
         effective_drop_prefix = (causal_k > 1) if drop_prefix_opt is None else bool(drop_prefix_opt)
         max_k_ref = int(self.hparams.max_k_ref)
-        inherent_wifi_window_s = int(self.hparams.inherent_wifi_window_s)
+        inherent_wifi_window_s = resolve_inherent_wifi_window_s(
+            self.hparams.wifi_file, self.hparams.inherent_wifi_window_s
+        )
+        self.resolved_inherent_wifi_window_s = inherent_wifi_window_s
 
         if self.hparams.split_protocol == "legacy_swap":
             video_train = None

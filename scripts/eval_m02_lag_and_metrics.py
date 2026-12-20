@@ -30,13 +30,17 @@ from torch.utils.data import DataLoader
 
 rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
 
-from scripts.eval_offline import compute_crowd_metrics, resolve_device
+from scripts.eval_offline import (
+    compute_crowd_metrics,
+    resolve_and_apply_fusion_ckpt_contract,
+    resolve_device,
+)
 from src.data.causal_wifi_datamodule import (
     CausalWifiDataset,
     DEFAULT_BS1_WIFI_FILE,
-    DEFAULT_INHERENT_WIFI_WINDOW_S,
     assert_causal_splits_disjoint,
     compute_indices_sha256,
+    resolve_inherent_wifi_window_s,
 )
 from src.data.fusion_datamodule import (
     FusionDataModule,
@@ -251,11 +255,12 @@ def evaluate_wifi_ckpt_m02(
         if exp_tau is not None
         else (meta.get("exp_tau") if meta.get("exp_tau") is not None else 5.0)
     )
-    eff_inherent_w = int(
+    raw_inherent_w = (
         inherent_wifi_window_s
         if inherent_wifi_window_s is not None
-        else meta.get("inherent_wifi_window_s", DEFAULT_INHERENT_WIFI_WINDOW_S)
+        else meta.get("inherent_wifi_window_s")
     )
+    eff_inherent_w = resolve_inherent_wifi_window_s(eff_wifi_file, raw_inherent_w)
     eff_nonneg = bool(meta.get("kernel_nonneg_output", False))
     eff_init_mode = str(meta.get("kernel_init_mode", "recent"))
     eff_dw_hidden = int(meta.get("dw_hidden_channels", 32))
@@ -407,11 +412,16 @@ def evaluate_fusion_ckpt_m02(
         cfg.data.num_workers = 0
         cfg.data.pin_memory = False
 
+    ckpt, resolved_seed, _ = resolve_and_apply_fusion_ckpt_contract(
+        ckpt_path=ckpt_path,
+        cfg=cfg,
+        overrides=list(overrides or []),
+    )
+
     datamodule: FusionDataModule = hydra.utils.instantiate(cfg.data)
     lit_model = hydra.utils.instantiate(cfg.model)
     validate_datamodule_model_contract(datamodule, lit_model)
 
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     state_dict = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
     lit_model.load_state_dict(state_dict, strict=True)
 
@@ -423,15 +433,28 @@ def evaluate_fusion_ckpt_m02(
     datamodule.setup(stage=split)
 
     if split == "test":
-        loader = datamodule.test_dataloader()
+        eval_dataset = datamodule.data_test
     elif split == "val":
-        loader = datamodule.val_dataloader()
-        if isinstance(loader, list) and len(loader) == 0:
+        eval_dataset = datamodule.data_val
+        if eval_dataset is None:
             raise ValueError("Validation split is empty.")
     elif split == "train":
-        loader = datamodule.train_dataloader()
+        eval_dataset = datamodule.data_train
     else:
         raise ValueError(f"Unsupported split: {split}")
+
+    if eval_dataset is None:
+        raise RuntimeError(f"Dataset for split {split!r} is not initialized.")
+
+    # P2-1: Always force shuffle=False regardless of datamodule shuffle_train setting
+    # so predictions remain strictly 1-to-1 aligned with eval_indices.
+    loader = DataLoader(
+        dataset=eval_dataset,
+        batch_size=int(datamodule.batch_size_per_device),
+        num_workers=0,
+        pin_memory=False,
+        shuffle=False,
+    )
 
     eval_indices = np.asarray(datamodule.split_indices[split], dtype=np.int64)
     raw_gt = scio.loadmat(os.path.join(datamodule.hparams.data_dir, datamodule.hparams.label_file))[
@@ -504,8 +527,11 @@ def evaluate_fusion_ckpt_m02(
         "causal_k": eff_k,
         "kernel_type": eff_kernel_type,
         "exp_tau": eff_tau,
-        "inherent_wifi_window_s": int(getattr(datamodule.hparams, "inherent_wifi_window_s", DEFAULT_INHERENT_WIFI_WINDOW_S)),
-        "seed": cfg.get("seed"),
+        "inherent_wifi_window_s": resolve_inherent_wifi_window_s(
+            str(datamodule.hparams.wifi_file),
+            getattr(datamodule.hparams, "inherent_wifi_window_s", None),
+        ),
+        "seed": resolved_seed,
         "num_trainable_kernel_params": int(num_k_params),
         "learned_weights": learned_weights,
         "kernel_info": kernel_info,
@@ -525,8 +551,64 @@ def evaluate_fusion_ckpt_m02(
     }
 
 
+def _norm_tau_for_key(kernel_type: str, exp_tau: Any) -> Optional[float]:
+    if str(kernel_type) != "fixed_trunc_exp" or exp_tau is None:
+        return None
+    return round(float(exp_tau), 12)
+
+
+def _fmt_tau_token(tau: Optional[float]) -> str:
+    if tau is None:
+        return "none"
+    # Produce stable decimal token (e.g. 2.0 -> "2.0", 5.0 -> "5.0", 3.5 -> "3.5").
+    s = f"{float(tau):.12g}"
+    if "." not in s and "e" not in s and "E" not in s:
+        s = f"{s}.0"
+    return s
+
+
+def _run_sort_key(r: Dict[str, Any]) -> Tuple[Any, ...]:
+    tau = _norm_tau_for_key(str(r["kernel_type"]), r.get("exp_tau"))
+    seed = r.get("seed")
+    return (
+        str(r["mode"]),
+        int(r["causal_k"]),
+        str(r["kernel_type"]),
+        (-1 if tau is None else 0, 0.0 if tau is None else float(tau)),
+        (0, 0) if seed is None else (1, int(seed)),
+        str(r.get("label", "")),
+    )
+
+
+def _select_baseline(
+    target_run: Dict[str, Any],
+    candidates: Sequence[Dict[str, Any]],
+    family_desc: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Order-independent seed-aware baseline selection (rejects ambiguous multi-seed sets)."""
+    if not candidates:
+        return None, None
+    target_seed = target_run.get("seed")
+    if target_seed is not None:
+        exact = [b for b in candidates if b.get("seed") == target_seed]
+        if len(exact) == 1:
+            return exact[0], "exact_seed"
+        if len(exact) > 1:
+            raise ValueError(
+                f"Ambiguous duplicate baselines matching seed={target_seed!r} for {family_desc}."
+            )
+    if len(candidates) == 1:
+        return candidates[0], "single_baseline"
+    avail_seeds = [b.get("seed") for b in sorted(candidates, key=_run_sort_key)]
+    raise ValueError(
+        f"Ambiguous multi-seed baseline for {family_desc}: target run {target_run.get('label')!r} "
+        f"(seed={target_seed!r}) does not match any of the available baseline seeds {avail_seeds}. "
+        f"Provide a matching seed baseline or disambiguate the manifest."
+    )
+
+
 def build_paired_summary(runs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Verify identical evaluation timestamps across runs and build equal-window paired tables."""
+    """Verify identical evaluation timestamps and build order-independent seed-paired summaries."""
     if not runs:
         raise ValueError("Cannot build paired summary from an empty run list.")
 
@@ -540,52 +622,109 @@ def build_paired_summary(runs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                 f"but {r['label']!r} has (count={r['eval_indices_count']}, sha256={r['eval_indices_sha256']})."
             )
 
-    by_mode_and_k: Dict[str, Dict[int, List[Dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
-    by_k: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    # Duplicate detection keyed on (mode, causal_k, kernel_type, exp_tau, seed).
+    seen_keys: Dict[Tuple[Any, ...], str] = {}
     for r in runs:
-        by_k[int(r["causal_k"])].append(r)
-        by_mode_and_k[str(r["mode"])][int(r["causal_k"])].append(r)
+        dup_key = (
+            str(r["mode"]),
+            int(r["causal_k"]),
+            str(r["kernel_type"]),
+            _norm_tau_for_key(str(r["kernel_type"]), r.get("exp_tau")),
+            r.get("seed"),
+        )
+        if dup_key in seen_keys:
+            raise ValueError(
+                f"Duplicate run key detected in paired summary {dup_key!r}: "
+                f"{seen_keys[dup_key]!r} conflicts with {r.get('label')!r}."
+            )
+        seen_keys[dup_key] = str(r.get("label", ""))
 
-    # Locate optional K=1 identity baseline per mode for fallback cross-K reference.
-    identity_k1_by_mode: Dict[str, Dict[str, Any]] = {}
-    for mode, k_map in by_mode_and_k.items():
-        for r in k_map.get(1, []):
-            if r["kernel_type"] == "identity":
-                identity_k1_by_mode[mode] = r
-                break
+    # Sort canonically so output is 100% invariant to input manifest row order.
+    sorted_runs = sorted(runs, key=_run_sort_key)
+
+    by_k: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    identity_k1_by_mode: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for r in sorted_runs:
+        k = int(r["causal_k"])
+        by_k[k].append(r)
+        if k == 1 and str(r["kernel_type"]) == "identity":
+            identity_k1_by_mode[str(r["mode"])].append(r)
 
     paired_by_k: Dict[str, Any] = {}
     for k in sorted(by_k.keys()):
-        k_runs = by_k[k]
-        baselines_by_mode: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
+        k_runs = sorted(by_k[k], key=_run_sort_key)
+        baselines_by_mode: Dict[str, Dict[str, List[Dict[str, Any]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        exp_by_mode_and_tau: Dict[str, Dict[Optional[float], List[Dict[str, Any]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
         for r in k_runs:
             mode = str(r["mode"])
             kt = str(r["kernel_type"])
-            if kt == "identity":
-                baselines_by_mode[mode]["identity"] = r
-            elif kt == "fixed_uniform":
-                baselines_by_mode[mode]["fixed_uniform"] = r
+            if kt in ("identity", "fixed_uniform"):
+                baselines_by_mode[mode][kt].append(r)
             elif kt == "fixed_trunc_exp":
-                tau_val = r.get("exp_tau")
-                tau_key = f"fixed_trunc_exp_tau{tau_val:g}" if tau_val is not None else "fixed_trunc_exp"
-                baselines_by_mode[mode][tau_key] = r
-                baselines_by_mode[mode].setdefault("fixed_trunc_exp", r)
+                tau_norm = _norm_tau_for_key(kt, r.get("exp_tau"))
+                exp_by_mode_and_tau[mode][tau_norm].append(r)
 
         comparisons: List[Dict[str, Any]] = []
         for r in k_runs:
-            if r["kernel_type"] not in LEARNED_KERNELS:
+            if str(r["kernel_type"]) not in LEARNED_KERNELS:
                 continue
             mode = str(r["mode"])
-            b_map = baselines_by_mode.get(mode, {})
             deltas: Dict[str, Dict[str, float]] = {}
-            for b_name, b_run in b_map.items():
-                if b_name == "fixed_trunc_exp":
-                    continue  # covered by tau-specific keys below; keep canonical if single
-                deltas[f"vs_{b_name}"] = _compute_metric_deltas(r, b_run)
-            if "fixed_trunc_exp" in b_map:
-                deltas.setdefault("vs_fixed_trunc_exp", _compute_metric_deltas(r, b_map["fixed_trunc_exp"]))
-            if "vs_identity" not in deltas and mode in identity_k1_by_mode:
-                deltas["vs_identity_k1"] = _compute_metric_deltas(r, identity_k1_by_mode[mode])
+            pairing_modes: Dict[str, str] = {}
+
+            for b_type in ("identity", "fixed_uniform"):
+                cands = baselines_by_mode.get(mode, {}).get(b_type, [])
+                matched, p_mode = _select_baseline(
+                    r, cands, family_desc=f"(mode={mode!r}, K={k}, kernel={b_type!r})"
+                )
+                if matched is not None and p_mode is not None:
+                    d_key = f"vs_{b_type}"
+                    deltas[d_key] = _compute_metric_deltas(r, matched)
+                    pairing_modes[d_key] = p_mode
+
+            tau_groups = exp_by_mode_and_tau.get(mode, {})
+            sorted_taus = sorted(
+                tau_groups.keys(), key=lambda t: (-1.0 if t is None else float(t))
+            )
+            single_tau_matched: Optional[Tuple[Dict[str, Any], str]] = None
+            for tau_val in sorted_taus:
+                cands = tau_groups[tau_val]
+                matched, p_mode = _select_baseline(
+                    r,
+                    cands,
+                    family_desc=(
+                        f"(mode={mode!r}, K={k}, kernel='fixed_trunc_exp', exp_tau={tau_val!r})"
+                    ),
+                )
+                if matched is not None and p_mode is not None:
+                    t_key = (
+                        f"vs_fixed_trunc_exp_tau{_fmt_tau_token(tau_val)}"
+                        if tau_val is not None
+                        else "vs_fixed_trunc_exp"
+                    )
+                    deltas[t_key] = _compute_metric_deltas(r, matched)
+                    pairing_modes[t_key] = p_mode
+                    if len(sorted_taus) == 1:
+                        single_tau_matched = (matched, p_mode)
+
+            if single_tau_matched is not None:
+                m_run, m_mode = single_tau_matched
+                deltas.setdefault("vs_fixed_trunc_exp", _compute_metric_deltas(r, m_run))
+                pairing_modes.setdefault("vs_fixed_trunc_exp", m_mode)
+
+            if "vs_identity" not in deltas and identity_k1_by_mode.get(mode):
+                matched_k1, p_mode_k1 = _select_baseline(
+                    r,
+                    identity_k1_by_mode[mode],
+                    family_desc=f"(mode={mode!r}, K=1, kernel='identity')",
+                )
+                if matched_k1 is not None and p_mode_k1 is not None:
+                    deltas["vs_identity_k1"] = _compute_metric_deltas(r, matched_k1)
+                    pairing_modes["vs_identity_k1"] = p_mode_k1
 
             comparisons.append(
                 {
@@ -601,7 +740,8 @@ def build_paired_summary(runs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                     "Cancel%": r["Cancel%"],
                     "peak_lag_pred": r["peak_lag_pred"],
                     "peak_lag_signal": r["peak_lag_signal"],
-                    "deltas": deltas,
+                    "deltas": {dk: deltas[dk] for dk in sorted(deltas.keys())},
+                    "pairing_modes": {dk: pairing_modes[dk] for dk in sorted(pairing_modes.keys())},
                 }
             )
 
@@ -635,9 +775,9 @@ def build_paired_summary(runs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     return {
         "eval_indices_count": int(ref_count),
         "eval_indices_sha256": str(ref_sha),
-        "num_runs": len(runs),
+        "num_runs": len(sorted_runs),
         "sign_convention": "negative_lag_means_signal_trails_gt (corr(signal[t], gt_total[t + lag]))",
-        "runs": list(runs),
+        "runs": sorted_runs,
         "paired_by_k": paired_by_k,
     }
 

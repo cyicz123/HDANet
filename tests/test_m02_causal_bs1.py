@@ -8,7 +8,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 import h5py
 import hydra
@@ -25,7 +25,9 @@ from torch import nn
 from scripts.eval_m02_lag_and_metrics import (
     build_paired_summary,
     compute_timestamp_aware_lag,
+    evaluate_fusion_ckpt_m02,
 )
+from scripts.eval_offline import evaluate_fusion_ckpt
 from src.data.causal_wifi_datamodule import (
     CausalWifiDataModule,
     PROTOCOL_B_MAX_CAUSAL_K,
@@ -33,6 +35,7 @@ from src.data.causal_wifi_datamodule import (
     build_causal_wifi_stack_at,
     compute_indices_sha256,
     filter_causal_train_indices,
+    resolve_inherent_wifi_window_s,
 )
 from src.data.fusion_datamodule import (
     FusionDataModule,
@@ -697,3 +700,447 @@ def test_end_to_end_pretrain_fusion_freeze_lock_and_lag_eval(tmp_path: Path) -> 
     bad_run["eval_indices_sha256"] = "0" * 64
     with pytest.raises(ValueError, match="mismatch"):
         build_paired_summary([id_run, bad_run])
+
+
+# ---------------------------------------------------------------------------
+# 6. Codex R1 regression tests (P1-1, P1-2, P1-3, P2-1)
+# ---------------------------------------------------------------------------
+def test_r1_p1_1_sw60_inherent_window_resolution_and_overlap(tmp_path: Path) -> None:
+    sw60_name = "des_maps_wifi_fz15_sigma2_bs1_sw60.mat"
+    assert resolve_inherent_wifi_window_s(sw60_name, None) == 60
+    assert resolve_inherent_wifi_window_s(BS1_NAME, None) == 30
+    assert resolve_inherent_wifi_window_s("synthetic_custom.mat", None) == 30
+    assert resolve_inherent_wifi_window_s("synthetic_custom.mat", 45) == 45
+
+    with pytest.raises(ValueError, match="Conflicting inherent_wifi_window_s=30"):
+        resolve_inherent_wifi_window_s(sw60_name, 30)
+    with pytest.raises(ValueError, match="Conflicting inherent_wifi_window_s=60"):
+        resolve_inherent_wifi_window_s(BS1_NAME, 60)
+
+    data_dir, _, _ = _create_synthetic_adca_dir(tmp_path, write_videos=False)
+    # Copy synthetic bs1 .mat as sw60 filename to exercise real filename resolution.
+    import shutil
+
+    shutil.copy2(data_dir / BS1_NAME, data_dir / sw60_name)
+
+    # sw60 + K=1 (effective_len=60 < 77) stays backward-compatible and passes.
+    dm_sw60_k1 = CausalWifiDataModule(
+        data_dir=str(data_dir),
+        wifi_file=sw60_name,
+        causal_window_k=1,
+        inherent_wifi_window_s=None,
+    )
+    dm_sw60_k1.setup()
+    assert dm_sw60_k1.resolved_inherent_wifi_window_s == 60
+    assert dm_sw60_k1.overlap_report["effective_support_len"] == 60
+    assert dm_sw60_k1.overlap_report["pairwise_effective_overlap"] == 0
+
+    # sw60 + K=20 (effective_len=79 >= 77) must fail with overlap [1442, 1443]!
+    with pytest.raises(ValueError, match="1442"):
+        dm_sw60_k20 = CausalWifiDataModule(
+            data_dir=str(data_dir),
+            wifi_file=sw60_name,
+            causal_window_k=20,
+            inherent_wifi_window_s=None,
+        )
+        dm_sw60_k20.setup()
+
+    with pytest.raises(ValueError, match="1443"):
+        dm_f_sw60 = FusionDataModule(
+            data_dir=str(data_dir),
+            wifi_file=sw60_name,
+            split_protocol="contiguous_guard",
+            fusion_video_scheme=0,
+            causal_window_k=20,
+            inherent_wifi_window_s=None,
+        )
+        dm_f_sw60.setup()
+
+    # Forcing inherent_wifi_window_s=30 on sw60.mat must raise ValueError immediately.
+    with pytest.raises(ValueError, match="Conflicting inherent_wifi_window_s=30"):
+        CausalWifiDataModule(
+            data_dir=str(data_dir),
+            wifi_file=sw60_name,
+            causal_window_k=20,
+            inherent_wifi_window_s=30,
+        )
+
+    # pretrain_unimodal.py CLI must also reject sw60 + K=20 overlap.
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "pretrain_unimodal.py"),
+            "--modality",
+            "wifi",
+            "--data-dir",
+            str(data_dir),
+            "--wifi-file",
+            sw60_name,
+            "--causal-k",
+            "20",
+            "--kernel-type",
+            "fixed_uniform",
+            "--epochs",
+            "1",
+            "--device",
+            "cpu",
+            "--output-dir",
+            str(tmp_path / "sw60_fail"),
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode != 0
+    assert "1442" in (res.stderr + res.stdout)
+
+
+def test_r1_p1_2_kernel_signature_and_ckpt_contract_guards(tmp_path: Path) -> None:
+    # 1) Direct CausalTemporalKernel state_dict signature guards (0 trainable params added)
+    k_exp2 = CausalTemporalKernel(causal_k=5, kernel_type="fixed_trunc_exp", exp_tau=2.0)
+    k_exp5 = CausalTemporalKernel(causal_k=5, kernel_type="fixed_trunc_exp", exp_tau=5.0)
+    k_unif = CausalTemporalKernel(causal_k=5, kernel_type="fixed_uniform")
+    assert k_exp2.num_trainable_parameters() == 0
+    assert k_unif.num_trainable_parameters() == 0
+
+    with pytest.raises(ValueError, match="signature mismatch"):
+        k_unif.load_state_dict(k_exp2.state_dict(), strict=True)
+    with pytest.raises(ValueError, match="exp_tau mismatch"):
+        k_exp5.load_state_dict(k_exp2.state_dict(), strict=True)
+
+    k_fir_raw = CausalTemporalKernel(causal_k=5, kernel_type="learned_signed_fir", nonneg_output=False)
+    k_fir_nn = CausalTemporalKernel(causal_k=5, kernel_type="learned_signed_fir", nonneg_output=True)
+    with pytest.raises(ValueError, match="signature mismatch"):
+        k_fir_nn.load_state_dict(k_fir_raw.state_dict(), strict=True)
+
+    # Stripping signature buffers must also be rejected.
+    stripped = {k: v for k, v in k_fir_raw.state_dict().items() if not k.startswith("_kernel_")}
+    with pytest.raises(ValueError, match="missing contract signature"):
+        k_fir_raw.load_state_dict(stripped, strict=False)
+
+    # 2) Detached Lightning .ckpt m02_contract persistence, weights_only=True safety,
+    #    conflict rejection, explicit None seed preservation, legacy seed=None, and resume seed guard.
+    data_dir, _, _ = _create_synthetic_adca_dir(
+        tmp_path, lag_s=5, write_videos=True, cameras=(3, 5, 4)
+    )
+    video_ckpts = _write_fake_video_proto_b_ckpts(tmp_path / "vid_proto_b", cameras=(3, 5, 4))
+    wifi_exp_ckpt = tmp_path / "wifi_exp2_k5.pth"
+    torch.save(
+        {
+            "split_protocol": "contiguous_guard",
+            "kernel_type": "fixed_trunc_exp",
+            "causal_k": 5,
+            "exp_tau": 2.0,
+            "kernel_nonneg_output": False,
+            "kernel_state_dict": k_exp2.state_dict(),
+            "wifi_backbone_state_dict": DetectionLeNet(output_size=5, use_attention=True).state_dict(),
+        },
+        wifi_exp_ckpt,
+    )
+
+    net_exp = CausalFusionNet(
+        wifi_config={"pretrained_path": None, "expected_split_protocol": "contiguous_guard", "freeze": True, "use_attention": True},
+        video_config={"pretrained_list": video_ckpts, "expected_split_protocol": "contiguous_guard", "freeze": True, "use_attention": True},
+        fusion_config={"fusion_video_scheme": 3, "video_indices": [3, 5, 4, 2, 1], "output_size": 5},
+        causal_k=5,
+        kernel_type="fixed_trunc_exp",
+        exp_tau=2.0,
+        kernel_nonneg_output=False,
+        wifi_pretrain_path=str(wifi_exp_ckpt),
+    )
+    lit_exp = FusionLitModule(net=net_exp, optimizer=None, scheduler=None, compile=False)
+    lit_exp.set_train_seed(77, explicit=True)
+    lit_exp.set_data_contract(
+        {
+            "wifi_file": BS1_NAME,
+            "causal_window_k": 5,
+            "drop_incomplete_train_prefix": True,
+            "max_k_ref": 30,
+            "inherent_wifi_window_s": 30,
+            "split_protocol": "contiguous_guard",
+            "fusion_video_scheme": 3,
+            "video_list": [3, 5, 4, 2, 1],
+        }
+    )
+
+    ckpt_dir = tmp_path / "detached_ckpts"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_seed77 = ckpt_dir / "exp2_seed77.ckpt"
+    payload77: Dict[str, Any] = {"state_dict": lit_exp.state_dict()}
+    lit_exp.on_save_checkpoint(payload77)
+    torch.save(payload77, ckpt_seed77)
+
+    # Pure-tensor / pure-primitive contract must survive weights_only=True!
+    reloaded_wo = torch.load(ckpt_seed77, map_location="cpu", weights_only=True)
+    assert reloaded_wo["m02_contract"]["train_seed"] == 77
+    assert reloaded_wo["m02_contract"]["kernel"]["kernel_type"] == "fixed_trunc_exp"
+    assert reloaded_wo["m02_contract"]["kernel"]["exp_tau"] == pytest.approx(2.0)
+
+    # Resume seed guard: explicit new seed is NOT overwritten by on_load_checkpoint
+    lit_resume_explicit = FusionLitModule(net=net_exp, optimizer=None, scheduler=None, compile=False)
+    lit_resume_explicit.set_train_seed(99, explicit=True)
+    lit_resume_explicit.on_load_checkpoint(reloaded_wo)
+    assert lit_resume_explicit._train_seed == 99
+
+    # Non-explicit resume restores checkpoint seed
+    lit_resume_auto = FusionLitModule(net=net_exp, optimizer=None, scheduler=None, compile=False)
+    lit_resume_auto.set_train_seed(42, explicit=False)
+    lit_resume_auto.on_load_checkpoint(reloaded_wo)
+    assert lit_resume_auto._train_seed == 77
+
+    # on_load_checkpoint must reject mismatched kernel config
+    net_unif = CausalFusionNet(
+        wifi_config={"pretrained_path": None, "expected_split_protocol": "contiguous_guard", "freeze": True, "use_attention": True},
+        video_config={"pretrained_list": video_ckpts, "expected_split_protocol": "contiguous_guard", "freeze": True, "use_attention": True},
+        fusion_config={"fusion_video_scheme": 3, "video_indices": [3, 5, 4, 2, 1], "output_size": 5},
+        causal_k=5,
+        kernel_type="fixed_uniform",
+        wifi_pretrain_path=None,
+    )
+    lit_unif = FusionLitModule(net=net_unif, optimizer=None, scheduler=None, compile=False)
+    with pytest.raises(ValueError, match="contract mismatch"):
+        lit_unif.on_load_checkpoint(reloaded_wo)
+
+    # Offline eval auto-aligns detached ckpt without kernel overrides & preserves seed=77
+    vid_list_ov = "model.net.video_config.pretrained_list=[" + ",".join(
+        f'"{Path(p).as_posix()}"' for p in video_ckpts
+    ) + "]"
+    base_ovs = [
+        f"data.data_dir={data_dir.as_posix()}",
+        "data.batch_size=128",
+        f"model.net.wifi_pretrain_path={wifi_exp_ckpt.as_posix()}",
+        vid_list_ov,
+    ]
+    rep_m02 = evaluate_fusion_ckpt_m02(
+        ckpt_path=str(ckpt_seed77),
+        experiment="proto_b_m02_causal",
+        overrides=base_ovs,
+        split="test",
+        device_arg="cpu",
+    )
+    assert rep_m02["seed"] == 77
+    assert rep_m02["kernel_type"] == "fixed_trunc_exp"
+    assert rep_m02["exp_tau"] == pytest.approx(2.0)
+    assert rep_m02["causal_k"] == 5
+
+    # eval_offline.py must also preserve seed=77 and reject conflicting overrides
+    import argparse
+
+    ns_ok = argparse.Namespace(
+        ckpt=str(ckpt_seed77),
+        config_name="train.yaml",
+        experiment="proto_b_m02_causal",
+        override=base_ovs,
+        split="test",
+        device="cpu",
+        save_preds_npz=None,
+    )
+    rep_off = evaluate_fusion_ckpt(ns_ok)
+    assert rep_off["seed"] == 77
+    assert rep_off["kernel_type"] == "fixed_trunc_exp"
+    assert rep_off["exp_tau"] == pytest.approx(2.0)
+
+    # Conflicting explicit overrides must be rejected loudly in both evaluators
+    for bad_ov in (
+        "model.net.kernel_type=fixed_uniform",
+        "model.net.exp_tau=5.0",
+        "model.net.kernel_nonneg_output=true",
+        "data.causal_window_k=10",
+    ):
+        with pytest.raises(ValueError, match="m02_contract"):
+            evaluate_fusion_ckpt_m02(
+                ckpt_path=str(ckpt_seed77),
+                experiment="proto_b_m02_causal",
+                overrides=base_ovs + [bad_ov],
+                split="test",
+                device_arg="cpu",
+            )
+        ns_bad = argparse.Namespace(**{**vars(ns_ok), "override": base_ovs + [bad_ov]})
+        with pytest.raises(ValueError, match="m02_contract"):
+            evaluate_fusion_ckpt(ns_bad)
+
+    # Explicit train_seed=None must stay None (never replaced with default 42)
+    ckpt_none_seed = ckpt_dir / "exp2_seed_none.ckpt"
+    lit_exp.set_train_seed(None, explicit=True)
+    payload_none: Dict[str, Any] = {"state_dict": lit_exp.state_dict()}
+    lit_exp.on_save_checkpoint(payload_none)
+    torch.save(payload_none, ckpt_none_seed)
+    rep_none = evaluate_fusion_ckpt_m02(
+        ckpt_path=str(ckpt_none_seed),
+        experiment="proto_b_m02_causal",
+        overrides=base_ovs,
+        split="test",
+        device_arg="cpu",
+    )
+    assert rep_none["seed"] is None
+
+    # Legacy ckpt without m02_contract or sibling .hydra/ must report seed=None (NOT 42!)
+    ckpt_legacy = ckpt_dir / "legacy_no_contract.ckpt"
+    torch.save({"state_dict": lit_exp.state_dict()}, ckpt_legacy)
+    rep_legacy = evaluate_fusion_ckpt_m02(
+        ckpt_path=str(ckpt_legacy),
+        experiment="proto_b_m02_causal",
+        overrides=base_ovs + [
+            "data.causal_window_k=5",
+            "model.net.kernel_type=fixed_trunc_exp",
+            "model.net.exp_tau=2.0",
+        ],
+        split="test",
+        device_arg="cpu",
+    )
+    assert rep_legacy["seed"] is None
+
+
+def test_r1_p1_3_paired_summary_order_independent_and_seed_matched() -> None:
+    sha = "a" * 64
+
+    def _run(label: str, kt: str, seed, total_mae: float, tau=None, k: int = 5):
+        return {
+            "label": label,
+            "mode": "wifi_only",
+            "causal_k": k,
+            "kernel_type": kt,
+            "exp_tau": tau,
+            "seed": seed,
+            "TotalMAE": total_mae,
+            "SumMAE": total_mae + 1.0,
+            "S1+S2 (U)": total_mae * 0.4,
+            "S3": total_mae * 0.2,
+            "Cancel%": 20.0,
+            "peak_lag_pred": -5,
+            "peak_corr_pred": 0.9,
+            "peak_lag_signal": -5,
+            "peak_corr_signal": 0.9,
+            "num_trainable_kernel_params": 6 if kt.startswith("learned") else 0,
+            "learned_weights": [0.0] * (k - 1) + [1.0],
+            "eval_indices_count": 532,
+            "eval_indices_sha256": sha,
+        }
+
+    runs_a = [
+        _run("unif_s10", "fixed_uniform", 10, 10.0),
+        _run("unif_s20", "fixed_uniform", 20, 14.0),
+        _run("exp2_s10", "fixed_trunc_exp", 10, 11.0, tau=2.0),
+        _run("exp5_s10", "fixed_trunc_exp", 10, 13.0, tau=5.0),
+        _run("exp2_s20", "fixed_trunc_exp", 20, 15.0, tau=2.0),
+        _run("exp5_s20", "fixed_trunc_exp", 20, 17.0, tau=5.0),
+        _run("fir_s10", "learned_signed_fir", 10, 9.0),
+        _run("fir_s20", "learned_signed_fir", 20, 12.0),
+    ]
+    runs_b = list(reversed(runs_a))
+    sum_a = build_paired_summary(runs_a)
+    sum_b = build_paired_summary(runs_b)
+
+    # Arbitrary permutation yields identical JSON output
+    assert json.dumps(sum_a, sort_keys=True) == json.dumps(sum_b, sort_keys=True)
+
+    cmps = {c["seed"]: c for c in sum_a["paired_by_k"]["5"]["comparisons"]}
+    # Seed 10 matches seed 10 uniform (10.0) -> 9.0 - 10.0 = -1.0 (exact_seed)
+    assert cmps[10]["deltas"]["vs_fixed_uniform"]["TotalMAE"] == pytest.approx(-1.0)
+    assert cmps[10]["pairing_modes"]["vs_fixed_uniform"] == "exact_seed"
+    # Seed 20 matches seed 20 uniform (14.0) -> 12.0 - 14.0 = -2.0 (exact_seed)
+    assert cmps[20]["deltas"]["vs_fixed_uniform"]["TotalMAE"] == pytest.approx(-2.0)
+    assert cmps[20]["pairing_modes"]["vs_fixed_uniform"] == "exact_seed"
+    # Multiple taus do NOT overwrite each other
+    assert cmps[10]["deltas"]["vs_fixed_trunc_exp_tau2.0"]["TotalMAE"] == pytest.approx(-2.0)
+    assert cmps[10]["deltas"]["vs_fixed_trunc_exp_tau5.0"]["TotalMAE"] == pytest.approx(-4.0)
+    assert cmps[20]["deltas"]["vs_fixed_trunc_exp_tau2.0"]["TotalMAE"] == pytest.approx(-3.0)
+    assert cmps[20]["deltas"]["vs_fixed_trunc_exp_tau5.0"]["TotalMAE"] == pytest.approx(-5.0)
+
+    # Duplicate key must raise ValueError
+    with pytest.raises(ValueError, match="Duplicate run key"):
+        build_paired_summary(runs_a + [_run("unif_s10_dup", "fixed_uniform", 10, 99.0)])
+
+    # Ambiguous multi-seed baseline with unmatched target seed must raise ValueError
+    with pytest.raises(ValueError, match="Ambiguous multi-seed baseline"):
+        build_paired_summary(
+            [
+                _run("unif_s10", "fixed_uniform", 10, 10.0),
+                _run("unif_s20", "fixed_uniform", 20, 14.0),
+                _run("fir_s30", "learned_signed_fir", 30, 11.0),
+            ]
+        )
+
+
+def test_r1_p2_1_eval_train_split_ignores_shuffle_train(tmp_path: Path) -> None:
+    lag_s = 5
+    data_dir, _, _ = _create_synthetic_adca_dir(
+        tmp_path, lag_s=lag_s, write_videos=True, cameras=(3, 5, 4)
+    )
+    video_ckpts = _write_fake_video_proto_b_ckpts(tmp_path / "vid_p2", cameras=(3, 5, 4))
+    k_id = CausalTemporalKernel(causal_k=5, kernel_type="identity")
+    wifi_ckpt = tmp_path / "wifi_id_k5.pth"
+    torch.save(
+        {
+            "split_protocol": "contiguous_guard",
+            "kernel_type": "identity",
+            "causal_k": 5,
+            "kernel_nonneg_output": False,
+            "kernel_state_dict": k_id.state_dict(),
+            "wifi_backbone_state_dict": DetectionLeNet(output_size=5, use_attention=True).state_dict(),
+        },
+        wifi_ckpt,
+    )
+    net = CausalFusionNet(
+        wifi_config={"pretrained_path": None, "expected_split_protocol": "contiguous_guard", "freeze": True, "use_attention": True},
+        video_config={"pretrained_list": video_ckpts, "expected_split_protocol": "contiguous_guard", "freeze": True, "use_attention": True},
+        fusion_config={"fusion_video_scheme": 3, "video_indices": [3, 5, 4, 2, 1], "output_size": 5},
+        causal_k=5,
+        kernel_type="identity",
+        wifi_pretrain_path=str(wifi_ckpt),
+    )
+    lit = FusionLitModule(net=net, optimizer=None, scheduler=None, compile=False)
+    lit.set_train_seed(17, explicit=True)
+    lit.set_data_contract(
+        {
+            "wifi_file": BS1_NAME,
+            "causal_window_k": 5,
+            "drop_incomplete_train_prefix": True,
+            "max_k_ref": 30,
+            "inherent_wifi_window_s": 30,
+            "split_protocol": "contiguous_guard",
+            "fusion_video_scheme": 3,
+            "video_list": [3, 5, 4, 2, 1],
+        }
+    )
+    fusion_ckpt = tmp_path / "id_k5_train.ckpt"
+    payload: Dict[str, Any] = {"state_dict": lit.state_dict()}
+    lit.on_save_checkpoint(payload)
+    torch.save(payload, fusion_ckpt)
+
+    vid_list_ov = "model.net.video_config.pretrained_list=[" + ",".join(
+        f'"{Path(p).as_posix()}"' for p in video_ckpts
+    ) + "]"
+    torch.manual_seed(1)
+    rep1 = evaluate_fusion_ckpt_m02(
+        ckpt_path=str(fusion_ckpt),
+        experiment="proto_b_m02_causal",
+        overrides=[
+            f"data.data_dir={data_dir.as_posix()}",
+            "data.batch_size=64",
+            "data.shuffle_train=true",
+            f"model.net.wifi_pretrain_path={wifi_ckpt.as_posix()}",
+            vid_list_ov,
+        ],
+        split="train",
+        device_arg="cpu",
+    )
+    torch.manual_seed(999)
+    rep2 = evaluate_fusion_ckpt_m02(
+        ckpt_path=str(fusion_ckpt),
+        experiment="proto_b_m02_causal",
+        overrides=[
+            f"data.data_dir={data_dir.as_posix()}",
+            "data.batch_size=64",
+            "data.shuffle_train=true",
+            f"model.net.wifi_pretrain_path={wifi_ckpt.as_posix()}",
+            vid_list_ov,
+        ],
+        split="train",
+        device_arg="cpu",
+    )
+    assert rep1["eval_indices_count"] == 1216 - 29
+    assert rep1["peak_lag_signal"] == -lag_s
+    assert rep2["peak_lag_signal"] == -lag_s
+    assert rep1["TotalMAE"] == pytest.approx(rep2["TotalMAE"], rel=1e-7, abs=1e-7)
+    assert rep1["seed"] == 17

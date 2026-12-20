@@ -235,3 +235,6 @@ class CausalFusionNet(nn.Module):
 
     def export_kernel_info(self) -> Dict[str, Any]:
         return self.causal_kernel.export_kernel_info()
+
+    def export_kernel_contract(self) -> Dict[str, Any]:
+        return self.causal_kernel.export_kernel_contract()

@@ -32,7 +32,47 @@ VALID_KERNEL_TYPES = (
     "learned_signed_dw",
 )
 
+KERNEL_TYPE_TO_ID = {name: idx for idx, name in enumerate(VALID_KERNEL_TYPES)}
+ID_TO_KERNEL_TYPE = {idx: name for idx, name in enumerate(VALID_KERNEL_TYPES)}
+
 VALID_INIT_MODES = ("uniform", "recent")
+
+
+def verify_kernel_contract_match(
+    expected: Dict[str, Any],
+    actual: Dict[str, Any],
+    context: str = "",
+) -> None:
+    """Strictly verify two kernel contract dicts match; raise ``ValueError`` on mismatch."""
+    prefix = f"{context}: " if context else ""
+    mismatches: List[str] = []
+
+    check_keys = (
+        "kernel_type",
+        "causal_k",
+        "nonneg_output",
+        "use_scale",
+        "use_bias",
+        "dw_hidden_channels",
+    )
+    for key in check_keys:
+        if key in expected and key in actual and expected[key] != actual[key]:
+            mismatches.append(f"{key} (expected={expected[key]!r}, got={actual[key]!r})")
+
+    eff_type = expected.get("kernel_type", actual.get("kernel_type"))
+    if eff_type == "fixed_trunc_exp" and "exp_tau" in expected and "exp_tau" in actual:
+        exp_t = expected["exp_tau"]
+        act_t = actual["exp_tau"]
+        if exp_t is None or act_t is None:
+            if exp_t != act_t:
+                mismatches.append(f"exp_tau (expected={exp_t!r}, got={act_t!r})")
+        elif not math.isclose(float(exp_t), float(act_t), rel_tol=1e-9, abs_tol=1e-12):
+            mismatches.append(f"exp_tau (expected={exp_t!r}, got={act_t!r})")
+
+    if mismatches:
+        raise ValueError(
+            f"{prefix}CausalTemporalKernel contract mismatch: " + "; ".join(mismatches)
+        )
 
 
 class CausalTemporalKernel(nn.Module):
@@ -143,6 +183,84 @@ class CausalTemporalKernel(nn.Module):
             # Zero-init final projection so step 0 is an exact identity on x[:, -1:].
             nn.init.zeros_(self.pw_out.weight)
             nn.init.zeros_(self.pw_out.bias)
+
+        # Pure-tensor non-trainable signature buffers (weights_only=True safe, 0 trainable params).
+        sig_vals = [
+            KERNEL_TYPE_TO_ID[self.kernel_type],
+            self.causal_k,
+            int(self.nonneg_output),
+            int(self.use_scale),
+            int(self.use_bias),
+            self.dw_hidden_channels,
+        ]
+        self.register_buffer("_kernel_signature", torch.tensor(sig_vals, dtype=torch.int64))
+        tau_val = float(self.exp_tau) if self.kernel_type == "fixed_trunc_exp" else float("nan")
+        self.register_buffer("_kernel_exp_tau", torch.tensor([tau_val], dtype=torch.float64))
+        self._register_load_state_dict_pre_hook(self._verify_state_dict_signature)
+
+    def _verify_state_dict_signature(
+        self,
+        state_dict: Dict[str, Any],
+        prefix: str,
+        local_metadata: Dict[str, Any],
+        strict: bool,
+        missing_keys: List[str],
+        unexpected_keys: List[str],
+        error_msgs: List[str],
+    ) -> None:
+        sig_key = f"{prefix}_kernel_signature"
+        tau_key = f"{prefix}_kernel_exp_tau"
+        if sig_key not in state_dict or tau_key not in state_dict:
+            raise ValueError(
+                f"CausalTemporalKernel checkpoint missing contract signature buffers "
+                f"({sig_key!r}, {tau_key!r}); refusing unchecked load into "
+                f"{self.export_kernel_contract()!r}."
+            )
+        actual_sig = state_dict[sig_key].detach().cpu().to(torch.int64).view(-1)
+        expected_sig = self._kernel_signature.detach().cpu().to(torch.int64).view(-1)
+        if actual_sig.shape != expected_sig.shape or not torch.equal(actual_sig, expected_sig):
+            def _fmt(t: torch.Tensor) -> str:
+                if t.numel() != 6:
+                    return str(t.tolist())
+                kt_name = ID_TO_KERNEL_TYPE.get(int(t[0].item()), f"id={int(t[0].item())}")
+                return (
+                    f"kernel_type={kt_name!r}, causal_k={int(t[1].item())}, "
+                    f"nonneg_output={bool(t[2].item())}, use_scale={bool(t[3].item())}, "
+                    f"use_bias={bool(t[4].item())}, dw_hidden_channels={int(t[5].item())}"
+                )
+
+            raise ValueError(
+                f"CausalTemporalKernel state_dict signature mismatch: "
+                f"checkpoint ({_fmt(actual_sig)}) != module ({_fmt(expected_sig)})."
+            )
+
+        actual_tau = float(state_dict[tau_key].detach().cpu().to(torch.float64).view(-1)[0].item())
+        if self.kernel_type == "fixed_trunc_exp":
+            if not math.isfinite(actual_tau) or not math.isclose(
+                actual_tau, self.exp_tau, rel_tol=1e-9, abs_tol=1e-12
+            ):
+                raise ValueError(
+                    f"CausalTemporalKernel exp_tau mismatch in state_dict: "
+                    f"checkpoint exp_tau={actual_tau!r} != module exp_tau={self.exp_tau!r}."
+                )
+        elif not math.isnan(actual_tau):
+            raise ValueError(
+                f"CausalTemporalKernel exp_tau mismatch in state_dict: "
+                f"expected NaN for kernel_type={self.kernel_type!r}, got {actual_tau!r}."
+            )
+
+    def export_kernel_contract(self) -> Dict[str, Any]:
+        """Return pure Python primitive contract identifying this kernel configuration."""
+        return {
+            "kernel_type": self.kernel_type,
+            "causal_k": int(self.causal_k),
+            "exp_tau": float(self.exp_tau) if self.kernel_type == "fixed_trunc_exp" else None,
+            "use_scale": bool(self.use_scale),
+            "use_bias": bool(self.use_bias),
+            "init_mode": str(self.init_mode),
+            "nonneg_output": bool(self.nonneg_output),
+            "dw_hidden_channels": int(self.dw_hidden_channels),
+        }
 
     def _effective_linear_weights(self) -> torch.Tensor:
         """Return effective 1D temporal weights ordered oldest -> newest (linear kernels)."""

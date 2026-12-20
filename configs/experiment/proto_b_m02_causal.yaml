@@ -40,7 +40,7 @@ data:
   causal_window_k: 20
   drop_incomplete_train_prefix: True
   max_k_ref: 30
-  inherent_wifi_window_s: 30
+  inherent_wifi_window_s: null
 
 trainer:
   min_epochs: 100
