@@ -294,18 +294,31 @@ class FusionDataModule(LightningDataModule):
         num_workers: int = 0,
         pin_memory: bool = False,
         shuffle_train: bool = False,
+        causal_window_k: int = 1,
+        drop_incomplete_train_prefix: Optional[bool] = None,
+        max_k_ref: int = 30,
+        inherent_wifi_window_s: int = 30,
     ) -> None:
         super().__init__()
         if split_protocol not in VALID_SPLIT_PROTOCOLS:
             raise ValueError(
                 f"Invalid split_protocol '{split_protocol}'. Expected one of {VALID_SPLIT_PROTOCOLS}."
             )
+        from src.data.causal_wifi_datamodule import (
+            validate_causal_window_k,
+            validate_positive_int,
+        )
+
+        validate_causal_window_k(causal_window_k)
+        validate_positive_int(max_k_ref, "max_k_ref")
+        validate_positive_int(inherent_wifi_window_s, "inherent_wifi_window_s")
         self.save_hyperparameters(logger=False)
 
         self.data_train: Optional[Dataset] = None
         self.data_val: Optional[Dataset] = None
         self.data_test: Optional[Dataset] = None
         self.split_indices: Dict[str, Optional[np.ndarray]] = {}
+        self.causal_overlap_report: Dict[str, Any] = {}
         self.batch_size_per_device = batch_size
 
     def prepare_data(self) -> None:
@@ -338,6 +351,12 @@ class FusionDataModule(LightningDataModule):
         wifi_all = load_wifi_array(wifi_path)
         labels_all = load_labels_array(label_path)
 
+        causal_k = int(self.hparams.causal_window_k)
+        drop_prefix_opt = self.hparams.drop_incomplete_train_prefix
+        effective_drop_prefix = (causal_k > 1) if drop_prefix_opt is None else bool(drop_prefix_opt)
+        max_k_ref = int(self.hparams.max_k_ref)
+        inherent_wifi_window_s = int(self.hparams.inherent_wifi_window_s)
+
         if self.hparams.split_protocol == "legacy_swap":
             video_train = None
             video_test = None
@@ -353,17 +372,71 @@ class FusionDataModule(LightningDataModule):
                 video_train = np.concatenate(tr_cams, axis=1)
                 video_test = np.concatenate(te_cams, axis=1)
 
-            self.data_train = FusionArrayDataset(wifi_all[trainidx], video_train, labels_all[trainidx])
-            self.data_train.indices = trainidx
-            self.data_test = FusionArrayDataset(wifi_all[testidx], video_test, labels_all[testidx])
-            self.data_test.indices = testidx
-            self.data_val = None if self.hparams.legacy_val_is_none else self.data_test
-            self.split_indices = {
-                "train": trainidx,
-                "val": None if self.hparams.legacy_val_is_none else testidx,
-                "test": testidx,
-            }
+            if causal_k == 1 and not effective_drop_prefix:
+                self.data_train = FusionArrayDataset(wifi_all[trainidx], video_train, labels_all[trainidx])
+                self.data_train.indices = trainidx
+                self.data_test = FusionArrayDataset(wifi_all[testidx], video_test, labels_all[testidx])
+                self.data_test.indices = testidx
+                self.data_val = None if self.hparams.legacy_val_is_none else self.data_test
+                self.split_indices = {
+                    "train": trainidx,
+                    "val": None if self.hparams.legacy_val_is_none else testidx,
+                    "test": testidx,
+                }
+            else:
+                from src.data.causal_wifi_datamodule import (
+                    CausalFusionArrayDataset,
+                    filter_causal_train_indices,
+                )
+
+                full_video_legacy = None
+                if scheme > 0 and video_train is not None and video_test is not None:
+                    full_video_legacy = np.empty(
+                        (TOTAL_TIMESTEPS, *video_train.shape[1:]), dtype=video_train.dtype
+                    )
+                    full_video_legacy[trainidx] = video_train
+                    full_video_legacy[testidx] = video_test
+                tr_filtered = filter_causal_train_indices(
+                    trainidx,
+                    causal_window_k=causal_k,
+                    drop_incomplete_train_prefix=effective_drop_prefix,
+                    max_k_ref=max_k_ref,
+                )
+                self.data_train = CausalFusionArrayDataset(
+                    wifi_all, full_video_legacy, labels_all, indices=tr_filtered, causal_window_k=causal_k
+                )
+                self.data_test = CausalFusionArrayDataset(
+                    wifi_all, full_video_legacy, labels_all, indices=testidx, causal_window_k=causal_k
+                )
+                self.data_val = None if self.hparams.legacy_val_is_none else self.data_test
+                self.split_indices = {
+                    "train": tr_filtered,
+                    "val": None if self.hparams.legacy_val_is_none else testidx,
+                    "test": testidx,
+                }
         else:
+            from src.data.causal_wifi_datamodule import (
+                CausalFusionArrayDataset,
+                assert_causal_splits_disjoint,
+                filter_causal_train_indices,
+            )
+
+            tr_idx_raw, va_idx, te_idx = get_protocol_b_splits()
+            tr_idx = filter_causal_train_indices(
+                tr_idx_raw,
+                causal_window_k=causal_k,
+                drop_incomplete_train_prefix=effective_drop_prefix,
+                max_k_ref=max_k_ref,
+            )
+            self.causal_overlap_report = assert_causal_splits_disjoint(
+                tr_idx,
+                va_idx,
+                te_idx,
+                causal_window_k=causal_k,
+                inherent_wifi_window_s=inherent_wifi_window_s,
+                split_protocol="contiguous_guard",
+            )
+
             full_video = None
             if scheme > 0:
                 cam_full = [
@@ -374,10 +447,20 @@ class FusionDataModule(LightningDataModule):
                 ]
                 full_video = np.concatenate(cam_full, axis=1)
 
-            tr_idx, va_idx, te_idx = get_protocol_b_splits()
-            self.data_train = FusionArrayDataset(wifi_all, full_video, labels_all, indices=tr_idx)
-            self.data_val = FusionArrayDataset(wifi_all, full_video, labels_all, indices=va_idx)
-            self.data_test = FusionArrayDataset(wifi_all, full_video, labels_all, indices=te_idx)
+            if causal_k == 1 and not effective_drop_prefix:
+                self.data_train = FusionArrayDataset(wifi_all, full_video, labels_all, indices=tr_idx)
+                self.data_val = FusionArrayDataset(wifi_all, full_video, labels_all, indices=va_idx)
+                self.data_test = FusionArrayDataset(wifi_all, full_video, labels_all, indices=te_idx)
+            else:
+                self.data_train = CausalFusionArrayDataset(
+                    wifi_all, full_video, labels_all, indices=tr_idx, causal_window_k=causal_k
+                )
+                self.data_val = CausalFusionArrayDataset(
+                    wifi_all, full_video, labels_all, indices=va_idx, causal_window_k=causal_k
+                )
+                self.data_test = CausalFusionArrayDataset(
+                    wifi_all, full_video, labels_all, indices=te_idx, causal_window_k=causal_k
+                )
             self.split_indices = {"train": tr_idx, "val": va_idx, "test": te_idx}
 
     def train_dataloader(self) -> DataLoader[Any]:

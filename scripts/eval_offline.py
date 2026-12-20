@@ -213,6 +213,14 @@ def evaluate_fusion_ckpt(args: argparse.Namespace) -> Dict[str, Any]:
         "seed": cfg.get("seed"),
         **computed,
     }
+    if hasattr(model.net, "causal_kernel"):
+        result["causal_window_k"] = int(model.net.causal_k)
+        result["kernel_type"] = str(model.net.kernel_type)
+        result["exp_tau"] = (
+            float(model.net.exp_tau) if model.net.kernel_type == "fixed_trunc_exp" else None
+        )
+        result["learned_weights"] = model.net.export_kernel_weights()
+        result["kernel_info"] = model.net.export_kernel_info()
     if saved_npz is not None:
         result["preds_npz"] = saved_npz
     return result

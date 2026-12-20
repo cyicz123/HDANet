@@ -1,0 +1,39 @@
+_target_: src.models.fusion_module.FusionLitModule
+
+defaults:
+  - base
+  - _self_
+
+net:
+  _target_: src.models.components.causal_fusion_net.CausalFusionNet
+  causal_k: ${data.causal_window_k}
+  kernel_type: "learned_signed_fir"
+  exp_tau: 5.0
+  use_scale: true
+  use_bias: true
+  init_mode: "recent"
+  kernel_nonneg_output: false
+  dw_hidden_channels: 32
+  freeze_kernel: true
+  wifi_pretrain_path: "${paths.root_dir}/logs/pretrain_proto_b/m02_causal/wifi_lenet_sa_proto_b.pth"
+  wifi_config:
+    pretrained_path: null
+    expected_split_protocol: "contiguous_guard"
+    freeze: true
+    use_attention: true
+  video_config:
+    pretrained_list:
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v1_proto_b.pth"
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v2_proto_b.pth"
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v3_proto_b.pth"
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v4_proto_b.pth"
+      - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v5_proto_b.pth"
+    expected_split_protocol: "contiguous_guard"
+    freeze: true
+    use_attention: true
+  fusion_config:
+    fusion_video_scheme: 3
+    video_indices: [3, 5, 4, 2, 1]
+    output_size: 5
+
+compile: false

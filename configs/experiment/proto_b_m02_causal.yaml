@@ -1,0 +1,67 @@
+# @package _global_
+
+defaults:
+  - override /model: fusion_module_m02_causal
+
+task_name: "proto_b_m02_causal"
+tags: ["proto_b", "hdanet", "m02", "causal_bs1"]
+test: True
+
+# Block 0 empirical note:
+#   des_maps_wifi_fz15_sigma2_bs1.mat is a ~30s sliding-window deduplicated-MAC
+#   density map (1 Hz, peak lag -14s), NOT an unwindowed 1s raw packet map.
+#   Protocol B (contiguous_guard) min cross-split gap is 77s, so K <= 46 keeps
+#   effective temporal support ~30 + K - 1 <= 75s < 77s with zero raw-second overlap.
+model:
+  net:
+    causal_k: ${data.causal_window_k}
+    kernel_type: "learned_signed_fir"
+    exp_tau: 5.0
+    freeze_kernel: True
+    kernel_nonneg_output: False
+    wifi_pretrain_path: "${paths.root_dir}/logs/pretrain_proto_b/m02_causal/wifi_lenet_sa_proto_b.pth"
+    wifi_config:
+      expected_split_protocol: "contiguous_guard"
+      freeze: True
+    video_config:
+      pretrained_list:
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v1_proto_b.pth"
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v2_proto_b.pth"
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v3_proto_b.pth"
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v4_proto_b.pth"
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v5_proto_b.pth"
+      expected_split_protocol: "contiguous_guard"
+      freeze: True
+
+data:
+  split_protocol: "contiguous_guard"
+  legacy_val_is_none: False
+  wifi_file: "des_maps_wifi_fz15_sigma2_bs1.mat"
+  causal_window_k: 20
+  drop_incomplete_train_prefix: True
+  max_k_ref: 30
+  inherent_wifi_window_s: 30
+
+trainer:
+  min_epochs: 100
+  max_epochs: 500
+  check_val_every_n_epoch: 1
+
+callbacks:
+  model_checkpoint:
+    _target_: src.callbacks.warmup_callbacks.WarmupModelCheckpoint
+    monitor: "val/total_mae"
+    mode: "min"
+    save_top_k: 1
+    save_last: True
+    min_epoch: 20
+  early_stopping:
+    _target_: src.callbacks.warmup_callbacks.WarmupEarlyStopping
+    monitor: "val/total_mae"
+    patience: 100
+    mode: "min"
+    min_epoch: 20
+
+logger:
+  tensorboard:
+    name: "proto_b_m02_causal"

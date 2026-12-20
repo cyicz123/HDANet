@@ -61,6 +61,15 @@ def validate_datamodule_model_contract(datamodule: Any, model: Any) -> None:
             f"Data/model contract mismatch: expected model.net.output_size == 5, got {output_size}"
         )
 
+    if hasattr(dm_hparams, "causal_window_k") and hasattr(net, "causal_k"):
+        data_k = int(dm_hparams.causal_window_k)
+        model_k = int(net.causal_k)
+        if data_k != model_k:
+            raise ValueError(
+                f"Data/model contract mismatch: data.causal_window_k ({data_k}) != "
+                f"model.net.causal_k ({model_k})"
+            )
+
     split_protocol = getattr(dm_hparams, "split_protocol", None)
     if split_protocol == "contiguous_guard":
         legacy_wifi_names = {"wifi_lenet5_sa.pth", "wifi-lenet-self_attention.pth"}

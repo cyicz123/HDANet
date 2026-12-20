@@ -4,22 +4,36 @@ import json
 import os
 import random
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import rootutils
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader, Dataset, TensorDataset
 
 rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
 
+from src.data.causal_wifi_datamodule import (
+    CausalWifiDataset,
+    DEFAULT_INHERENT_WIFI_WINDOW_S,
+    DEFAULT_MAX_K_REF,
+    assert_causal_splits_disjoint,
+    compute_indices_sha256,
+    filter_causal_train_indices,
+)
 from src.data.fusion_datamodule import (
     get_protocol_b_splits,
     load_labels_array,
     load_split_indices,
     load_wifi_array,
     reconstruct_full_video,
+)
+from src.models.components.causal_temporal_kernel import (
+    VALID_INIT_MODES,
+    VALID_KERNEL_TYPES,
+    CausalTemporalKernel,
+    CausalWifiNet,
 )
 from src.models.components.detection_lenet import DetectionLeNet
 from src.models.components.detection_resnet import DetectionResNet34
@@ -81,12 +95,12 @@ def evaluate_unimodal(
 
 def train_single_unimodal(
     model: nn.Module,
-    x_train: np.ndarray,
-    y_train: np.ndarray,
-    x_val: np.ndarray,
-    y_val: np.ndarray,
-    x_test: np.ndarray,
-    y_test: np.ndarray,
+    x_train: Optional[np.ndarray],
+    y_train: Optional[np.ndarray],
+    x_val: Optional[np.ndarray],
+    y_val: Optional[np.ndarray],
+    x_test: Optional[np.ndarray],
+    y_test: Optional[np.ndarray],
     epochs: int,
     batch_size: int,
     lr: float,
@@ -94,26 +108,49 @@ def train_single_unimodal(
     ckpt_path: Path,
     metadata: Dict[str, Any],
     min_select_epoch: int = 20,
+    train_dataset: Optional[Dataset] = None,
+    val_dataset: Optional[Dataset] = None,
+    test_dataset: Optional[Dataset] = None,
+    kernel_weight_decay: float = 0.0,
 ) -> Dict[str, Any]:
-    train_loader = DataLoader(
-        TensorDataset(torch.from_numpy(x_train).float(), torch.from_numpy(y_train).float()),
-        batch_size=batch_size,
-        shuffle=True,
-    )
-    val_loader = DataLoader(
-        TensorDataset(torch.from_numpy(x_val).float(), torch.from_numpy(y_val).float()),
-        batch_size=batch_size,
-        shuffle=False,
-    )
-    test_loader = DataLoader(
-        TensorDataset(torch.from_numpy(x_test).float(), torch.from_numpy(y_test).float()),
-        batch_size=batch_size,
-        shuffle=False,
-    )
+    if train_dataset is None:
+        assert x_train is not None and y_train is not None
+        train_dataset = TensorDataset(
+            torch.from_numpy(x_train).float(), torch.from_numpy(y_train).float()
+        )
+    if val_dataset is None:
+        assert x_val is not None and y_val is not None
+        val_dataset = TensorDataset(
+            torch.from_numpy(x_val).float(), torch.from_numpy(y_val).float()
+        )
+    if test_dataset is None:
+        assert x_test is not None and y_test is not None
+        test_dataset = TensorDataset(
+            torch.from_numpy(x_test).float(), torch.from_numpy(y_test).float()
+        )
+
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
+    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
 
     model = model.to(device)
     criterion = nn.MSELoss()
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+
+    if isinstance(model, CausalWifiNet):
+        kernel_params = [p for p in model.causal_kernel.parameters() if p.requires_grad]
+        backbone_params = [p for p in model.lenet.parameters() if p.requires_grad]
+        param_groups: List[Dict[str, Any]] = []
+        if kernel_params:
+            param_groups.append(
+                {"params": kernel_params, "weight_decay": float(kernel_weight_decay)}
+            )
+        if backbone_params:
+            param_groups.append({"params": backbone_params, "weight_decay": 0.0})
+        optimizer = torch.optim.Adam(param_groups, lr=lr)
+    else:
+        optimizer = torch.optim.Adam(
+            [p for p in model.parameters() if p.requires_grad], lr=lr
+        )
 
     best_val_mae = float("inf")
     best_epoch = 0
@@ -143,9 +180,40 @@ def train_single_unimodal(
     model.load_state_dict(best_state, strict=True)
     test_metrics = evaluate_unimodal(model, test_loader, device)
 
+    extra_ckpt_fields: Dict[str, Any] = {}
+    extra_summary_fields: Dict[str, Any] = {}
+    if isinstance(model, CausalWifiNet):
+        kernel_sd = {
+            k: v.detach().cpu().clone() for k, v in model.causal_kernel.state_dict().items()
+        }
+        backbone_sd = {
+            k: v.detach().cpu().clone() for k, v in model.lenet.state_dict().items()
+        }
+        learned_weights = model.causal_kernel.export_kernel_weights()
+        kernel_info = model.causal_kernel.export_kernel_info()
+        num_k_params = model.causal_kernel.num_trainable_parameters()
+        # Keep "model" equal to DetectionLeNet state_dict for backward compatibility
+        # with standard non-causal loaders when applicable.
+        saved_model_sd = backbone_sd
+        extra_ckpt_fields = {
+            "causal_model_state_dict": best_state,
+            "kernel_state_dict": kernel_sd,
+            "wifi_backbone_state_dict": backbone_sd,
+            "learned_weights": learned_weights,
+            "kernel_info": kernel_info,
+            "num_trainable_kernel_params": num_k_params,
+        }
+        extra_summary_fields = {
+            "learned_weights": learned_weights,
+            "kernel_info": kernel_info,
+            "num_trainable_kernel_params": num_k_params,
+        }
+    else:
+        saved_model_sd = best_state
+
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "model": best_state,
+        "model": saved_model_sd,
         "epoch": best_epoch,
         "metrics": {
             "val": best_val_metrics,
@@ -155,6 +223,7 @@ def train_single_unimodal(
         "min_select_epoch": int(min_select_epoch),
         "effective_min_select_epoch": int(effective_min_select_epoch),
         **metadata,
+        **extra_ckpt_fields,
     }
     torch.save(payload, ckpt_path)
 
@@ -166,6 +235,7 @@ def train_single_unimodal(
         "val_metrics": best_val_metrics,
         "test_metrics": test_metrics,
         **metadata,
+        **extra_summary_fields,
     }
 
 
@@ -178,13 +248,22 @@ def main() -> None:
     parser.add_argument("--data-dir", type=str, default="data/adca")
     parser.add_argument("--index-file", type=str, default="trainidx15rand.mat")
     parser.add_argument(
-        "--wifi-file", type=str, default="des_maps_wifi_fz15_sigma2_bs1_sw60.mat"
+        "--wifi-file",
+        type=str,
+        default="des_maps_wifi_fz15_sigma2_bs1_sw60.mat",
+        help=(
+            "WiFi density map .mat filename inside --data-dir. Note: "
+            "des_maps_wifi_fz15_sigma2_bs1.mat is a ~30s sliding-window deduplicated-MAC "
+            "density map (1 Hz, peak lag -14s), NOT an unwindowed 1s raw packet map; "
+            "sw60.mat uses a 60s window (peak lag -28s)."
+        ),
     )
     parser.add_argument("--label-file", type=str, default="gt_counts.mat")
     parser.add_argument("--img-dir", type=str, default="imgdata")
     parser.add_argument("--video-prefix", type=str, default="crop")
     parser.add_argument("--output-dir", type=str, default="logs/pretrain_proto_b")
     parser.add_argument("--output-json", type=str, default=None)
+    parser.add_argument("--wifi-ckpt-name", type=str, default="wifi_lenet_sa_proto_b.pth")
     parser.add_argument("--epochs", type=int, default=500)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--wifi-lr", type=float, default=1e-4)
@@ -193,6 +272,73 @@ def main() -> None:
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--use-attention", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--min-select-epoch", type=int, default=20)
+    # M02 causal temporal kernel arguments (backward-compatible defaults)
+    parser.add_argument(
+        "--causal-k",
+        type=int,
+        default=1,
+        help="Causal WiFi history stack length K ([t-K+1 .. t], oldest to newest). Protocol B allows K <= 46.",
+    )
+    parser.add_argument(
+        "--kernel-type",
+        choices=list(VALID_KERNEL_TYPES),
+        default="identity",
+        help="Causal temporal kernel type applied before unmodified DetectionLeNet.",
+    )
+    parser.add_argument(
+        "--exp-tau",
+        type=float,
+        default=5.0,
+        help="Decay time constant tau (seconds) for --kernel-type fixed_trunc_exp.",
+    )
+    parser.add_argument(
+        "--max-k-ref",
+        type=int,
+        default=DEFAULT_MAX_K_REF,
+        help="Reference max K for aligned train prefix dropping (drops t < max(causal_k-1, max_k_ref-1)).",
+    )
+    parser.add_argument(
+        "--drop-incomplete-train-prefix",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Drop incomplete train prefix samples t < max(causal_k-1, max_k_ref-1). "
+            "Defaults to True when --causal-k > 1, and False for legacy --causal-k 1."
+        ),
+    )
+    parser.add_argument(
+        "--inherent-wifi-window-s",
+        type=int,
+        default=DEFAULT_INHERENT_WIFI_WINDOW_S,
+        help=(
+            "Inherent sliding window duration (s) of the WiFi input map for cross-split "
+            "zero-overlap checking (30 for bs1.mat ~30s window; 60 for sw60.mat)."
+        ),
+    )
+    parser.add_argument(
+        "--kernel-weight-decay",
+        type=float,
+        default=0.0,
+        help="Optional L2 weight decay applied exclusively to trainable causal kernel parameters.",
+    )
+    parser.add_argument(
+        "--kernel-nonneg-output",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Apply ReLU non-negativity clamp to causal kernel output before DetectionLeNet.",
+    )
+    parser.add_argument(
+        "--kernel-init-mode",
+        choices=list(VALID_INIT_MODES),
+        default="recent",
+        help="Initialization mode for --kernel-type learned_softmax.",
+    )
+    parser.add_argument(
+        "--dw-hidden-channels",
+        type=int,
+        default=32,
+        help="Hidden channels for --kernel-type learned_signed_dw (default 32 keeps params < 5000).",
+    )
     args = parser.parse_args()
 
     setup_seed(args.seed)
@@ -203,6 +349,17 @@ def main() -> None:
     trainidx, testidx = load_split_indices(os.path.join(args.data_dir, args.index_file))
     tr_idx, va_idx, te_idx = get_protocol_b_splits()
     labels_all = load_labels_array(os.path.join(args.data_dir, args.label_file))
+
+    effective_drop_prefix = (
+        (args.causal_k > 1)
+        if args.drop_incomplete_train_prefix is None
+        else bool(args.drop_incomplete_train_prefix)
+    )
+    is_causal_mode = (
+        args.causal_k > 1
+        or args.kernel_type != "identity"
+        or effective_drop_prefix
+    )
 
     summary: Dict[str, Any] = {
         "split_protocol": "contiguous_guard",
@@ -219,25 +376,101 @@ def main() -> None:
     }
 
     if args.modality in ("wifi", "all"):
-        wifi_all = load_wifi_array(os.path.join(args.data_dir, args.wifi_file))
-        wifi_model = DetectionLeNet(output_size=5, use_attention=args.use_attention)
-        wifi_ckpt = out_dir / "wifi_lenet_sa_proto_b.pth"
-        res = train_single_unimodal(
-            model=wifi_model,
-            x_train=wifi_all[tr_idx],
-            y_train=labels_all[tr_idx],
-            x_val=wifi_all[va_idx],
-            y_val=labels_all[va_idx],
-            x_test=wifi_all[te_idx],
-            y_test=labels_all[te_idx],
-            epochs=args.epochs,
-            batch_size=args.batch_size,
-            lr=args.wifi_lr,
-            device=device,
-            ckpt_path=wifi_ckpt,
-            metadata={"modality": "wifi", "lr": args.wifi_lr, "seed": args.seed},
-            min_select_epoch=args.min_select_epoch,
+        tr_idx_wifi = filter_causal_train_indices(
+            tr_idx,
+            causal_window_k=args.causal_k,
+            drop_incomplete_train_prefix=effective_drop_prefix,
+            max_k_ref=args.max_k_ref,
         )
+        overlap_report = assert_causal_splits_disjoint(
+            tr_idx_wifi,
+            va_idx,
+            te_idx,
+            causal_window_k=args.causal_k,
+            inherent_wifi_window_s=args.inherent_wifi_window_s,
+            split_protocol="contiguous_guard",
+        )
+        wifi_all = load_wifi_array(os.path.join(args.data_dir, args.wifi_file))
+        wifi_ckpt = out_dir / args.wifi_ckpt_name
+
+        wifi_meta: Dict[str, Any] = {
+            "modality": "wifi",
+            "wifi_file": str(args.wifi_file),
+            "lr": args.wifi_lr,
+            "seed": int(args.seed),
+            "use_attention": bool(args.use_attention),
+            "causal_k": int(args.causal_k),
+            "kernel_type": str(args.kernel_type),
+            "exp_tau": float(args.exp_tau) if args.kernel_type == "fixed_trunc_exp" else None,
+            "max_k_ref": int(args.max_k_ref),
+            "drop_incomplete_train_prefix": bool(effective_drop_prefix),
+            "inherent_wifi_window_s": int(args.inherent_wifi_window_s),
+            "kernel_nonneg_output": bool(args.kernel_nonneg_output),
+            "kernel_weight_decay": float(args.kernel_weight_decay),
+            "kernel_init_mode": str(args.kernel_init_mode),
+            "dw_hidden_channels": int(args.dw_hidden_channels),
+            "train_indices_count": int(len(tr_idx_wifi)),
+            "val_indices_count": int(len(va_idx)),
+            "test_indices_count": int(len(te_idx)),
+            "train_indices_sha256": compute_indices_sha256(tr_idx_wifi),
+            "val_indices_sha256": compute_indices_sha256(va_idx),
+            "test_indices_sha256": compute_indices_sha256(te_idx),
+            "cross_split_overlap_check": overlap_report,
+        }
+
+        if is_causal_mode:
+            kernel = CausalTemporalKernel(
+                causal_k=args.causal_k,
+                kernel_type=args.kernel_type,
+                exp_tau=args.exp_tau,
+                init_mode=args.kernel_init_mode,
+                nonneg_output=args.kernel_nonneg_output,
+                dw_hidden_channels=args.dw_hidden_channels,
+            )
+            lenet = DetectionLeNet(output_size=5, use_attention=args.use_attention)
+            wifi_model: nn.Module = CausalWifiNet(causal_kernel=kernel, lenet=lenet)
+            ds_tr = CausalWifiDataset(wifi_all, labels_all, tr_idx_wifi, causal_window_k=args.causal_k)
+            ds_va = CausalWifiDataset(wifi_all, labels_all, va_idx, causal_window_k=args.causal_k)
+            ds_te = CausalWifiDataset(wifi_all, labels_all, te_idx, causal_window_k=args.causal_k)
+            res = train_single_unimodal(
+                model=wifi_model,
+                x_train=None,
+                y_train=None,
+                x_val=None,
+                y_val=None,
+                x_test=None,
+                y_test=None,
+                epochs=args.epochs,
+                batch_size=args.batch_size,
+                lr=args.wifi_lr,
+                device=device,
+                ckpt_path=wifi_ckpt,
+                metadata=wifi_meta,
+                min_select_epoch=args.min_select_epoch,
+                train_dataset=ds_tr,
+                val_dataset=ds_va,
+                test_dataset=ds_te,
+                kernel_weight_decay=args.kernel_weight_decay,
+            )
+            summary["splits"]["wifi_train_effective"] = int(len(tr_idx_wifi))
+        else:
+            wifi_model = DetectionLeNet(output_size=5, use_attention=args.use_attention)
+            res = train_single_unimodal(
+                model=wifi_model,
+                x_train=wifi_all[tr_idx_wifi],
+                y_train=labels_all[tr_idx_wifi],
+                x_val=wifi_all[va_idx],
+                y_val=labels_all[va_idx],
+                x_test=wifi_all[te_idx],
+                y_test=labels_all[te_idx],
+                epochs=args.epochs,
+                batch_size=args.batch_size,
+                lr=args.wifi_lr,
+                device=device,
+                ckpt_path=wifi_ckpt,
+                metadata=wifi_meta,
+                min_select_epoch=args.min_select_epoch,
+            )
         summary["artifacts"]["wifi"] = res
 
     if args.modality in ("video", "all"):
