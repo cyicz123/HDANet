@@ -16,7 +16,10 @@ Implements:
 
 from __future__ import annotations
 
+import logging
 import os
+import pickle
+import warnings
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -32,10 +35,12 @@ from src.models.components.detection_lenet import DetectionLeNet
 from src.models.components.detection_resnet import DetectionResNet34
 from src.models.components.pretrained_utils import (
     _AuthorCompatPickleModule,
+    _resolve_video_ckpt_path,
     freeze_module,
-    load_pretrained_state_dict,
-    load_video_backbones,
+    unpack_checkpoint_state_dict,
 )
+
+log = logging.getLogger(__name__)
 
 VALID_METHOD_VARIANTS: Tuple[str, ...] = (
     "pb_distill",
@@ -44,6 +49,7 @@ VALID_METHOD_VARIANTS: Tuple[str, ...] = (
     "wifi_only_lowlabel",
     "hdanet_lowlabel",
     "ratecount_zero_label",
+    "ratecount_uniform_approx",
 )
 
 VALID_MASK_MODES: Tuple[str, ...] = ("simplex", "spatial_softmax")
@@ -56,6 +62,119 @@ _FORBIDDEN_FULL_5ZONE_WIFI_NAMES = frozenset(
         "wifi-lenet-self_attention.pth",
     }
 )
+
+
+def compute_pair_cancel_metrics(
+    u_mae: float,
+    d_mae: float,
+    s_mae: float,
+    t_mae: float,
+) -> Dict[str, float]:
+    """Compute pair-aware blind error cancellation ``100 * (D - U) / D`` and full-scene cancellation.
+
+    When ``D == 0`` (or ``S == 0``), returns ``0.0`` for the corresponding ratio/percentage.
+    """
+    u_f = float(u_mae)
+    d_f = float(d_mae)
+    s_f = float(s_mae)
+    t_f = float(t_mae)
+    cancel_ratio = float((d_f - u_f) / d_f) if d_f > 0.0 else 0.0
+    scene_cancel_ratio = float((s_f - t_f) / s_f) if s_f > 0.0 else 0.0
+    return {
+        "cancel_ratio": cancel_ratio,
+        "cancel_pct": float(100.0 * cancel_ratio),
+        "scene_cancel_ratio": scene_cancel_ratio,
+        "scene_cancel_pct": float(100.0 * scene_cancel_ratio),
+    }
+
+
+def load_protocol_b_checkpoint_safe(
+    ckpt_path: str,
+    expected_split_protocol: Optional[str] = "contiguous_guard",
+    require_visible_only_scope: bool = False,
+) -> Any:
+    """Load a Protocol B checkpoint ONCE preferring ``weights_only=True``.
+
+    If ``weights_only=True`` fails due to legacy pickle globals in pre-existing local Protocol B
+    weights (e.g. older Lightning checkpoints on A100), emits an explicit warning and falls back
+    once to ``weights_only=False`` with ``_AuthorCompatPickleModule``. Protocol and scope metadata
+    are then strictly verified on the single loaded object.
+    """
+    if not ckpt_path or not os.path.exists(ckpt_path):
+        raise FileNotFoundError(f"Pretrained checkpoint not found: {ckpt_path}")
+
+    try:
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    except (pickle.UnpicklingError, RuntimeError, TypeError) as exc:
+        msg = (
+            f"weights_only=True failed for Protocol B checkpoint {ckpt_path!r} ({exc}); "
+            "falling back ONCE to weights_only=False for legacy trusted local checkpoint."
+        )
+        warnings.warn(msg, UserWarning, stacklevel=2)
+        log.warning(msg)
+        ckpt = torch.load(
+            ckpt_path,
+            map_location="cpu",
+            weights_only=False,
+            pickle_module=_AuthorCompatPickleModule,
+        )
+
+    if expected_split_protocol:
+        actual_protocol = ckpt.get("split_protocol") if isinstance(ckpt, dict) else None
+        if actual_protocol != expected_split_protocol:
+            raise RuntimeError(
+                f"Split protocol mismatch for checkpoint {ckpt_path!r}: "
+                f"expected split_protocol={expected_split_protocol!r}, got {actual_protocol!r}."
+            )
+
+    if require_visible_only_scope:
+        embedded_scope = ckpt.get("pretrained_scope") if isinstance(ckpt, dict) else None
+        if embedded_scope != "visible_only":
+            raise ValueError(
+                f"Zero-leakage guard: checkpoint {ckpt_path!r} does not declare "
+                f"pretrained_scope='visible_only' (got {embedded_scope!r})."
+            )
+
+    return ckpt
+
+
+def _apply_checkpoint_state_dict(
+    module: nn.Module,
+    ckpt: Any,
+    ckpt_path: str,
+    required_prefixes: Optional[Sequence[str]] = None,
+) -> Tuple[List[str], List[str]]:
+    """Apply state_dict from an already-loaded checkpoint object with shape & prefix checks."""
+    raw_sd = unpack_checkpoint_state_dict(ckpt, ckpt_path=ckpt_path)
+    module_sd = module.state_dict()
+    shape_mismatches = []
+    for k, v in raw_sd.items():
+        if k in module_sd:
+            expected_shape = tuple(module_sd[k].shape)
+            actual_shape = tuple(v.shape) if hasattr(v, "shape") else None
+            if actual_shape != expected_shape:
+                shape_mismatches.append(f"{k}: checkpoint {actual_shape} != module {expected_shape}")
+    if shape_mismatches:
+        raise RuntimeError(
+            f"Shape mismatch when loading pretrained weights from {ckpt_path}: "
+            + "; ".join(shape_mismatches)
+        )
+    missing_keys, unexpected_keys = module.load_state_dict(raw_sd, strict=False)
+    if required_prefixes:
+        empty_prefixes = [p for p in required_prefixes if not any(k.startswith(p) for k in module_sd)]
+        if empty_prefixes:
+            raise RuntimeError(
+                f"Required prefixes {empty_prefixes} do not match any keys in {module.__class__.__name__}"
+            )
+        missing_required = [
+            k for k in missing_keys if any(k.startswith(prefix) for prefix in required_prefixes)
+        ]
+        if missing_required:
+            raise RuntimeError(
+                f"Missing required pretrained keys from {ckpt_path} "
+                f"(prefixes={tuple(required_prefixes)}): {missing_required}"
+            )
+    return list(missing_keys), list(unexpected_keys)
 
 
 def assert_no_leaked_wifi_checkpoint(
@@ -84,21 +203,13 @@ def assert_no_leaked_wifi_checkpoint(
             "'visible_only'). Full-5-zone pretrained WiFi weights (e.g. B0) would leak blind labels."
         )
 
-    # If the file exists locally, also verify its embedded metadata explicitly declares visible_only.
+    # If the file exists locally, verify its embedded metadata via safe single-load helper.
     if os.path.exists(path_str):
-        ckpt = torch.load(
+        load_protocol_b_checkpoint_safe(
             path_str,
-            map_location="cpu",
-            weights_only=False,
-            pickle_module=_AuthorCompatPickleModule,
+            expected_split_protocol=None,
+            require_visible_only_scope=True,
         )
-        embedded_scope = ckpt.get("pretrained_scope") if isinstance(ckpt, dict) else None
-        if embedded_scope != "visible_only":
-            raise ValueError(
-                f"Zero-leakage guard: checkpoint {path_str!r} does not declare "
-                f"pretrained_scope='visible_only' (got {embedded_scope!r}). Refusing to load "
-                f"when blind_label_frac={frac} < 1.0."
-            )
 
 
 def _masked_blind_l1_loss(
@@ -137,18 +248,24 @@ def _build_visible_video_backbones(
                 "Route 2 requires video_config.expected_split_protocol='contiguous_guard', "
                 f"got {expected_proto!r}."
             )
-        models, _ = load_video_backbones(
-            video_config={
-                "pretrained_list": list(pretrained_list),
-                "use_attention": use_attention,
-                "freeze": True,
-                "expected_split_protocol": "contiguous_guard",
-            },
-            fusion_video_scheme=len(visible_zones),
-            video_list=list(visible_zones),
-        )
-        for m in models:
-            freeze_module(m)
+        base_prefixes = ("conv1.", "conv2.", "conv3.", "conv4.", "conv5.")
+        required_prefixes = (*base_prefixes, "tse5.") if use_attention else base_prefixes
+        models = nn.ModuleList()
+        for cam_id in visible_zones:
+            ckpt_path = _resolve_video_ckpt_path(
+                list(pretrained_list),
+                int(cam_id),
+                expected_split_protocol="contiguous_guard",
+            )
+            ckpt = load_protocol_b_checkpoint_safe(
+                ckpt_path,
+                expected_split_protocol="contiguous_guard",
+                require_visible_only_scope=False,
+            )
+            resnet = DetectionResNet34(output_size=1, use_attention=use_attention)
+            _apply_checkpoint_state_dict(resnet, ckpt, ckpt_path, required_prefixes=required_prefixes)
+            freeze_module(resnet)
+            models.append(resnet)
         return models
 
     if not allow_random_video_init:
@@ -296,11 +413,16 @@ class PBDistillNet(nn.Module):
             spatial_size=self.spatial_size,
         )
         if wifi_ckpt_path:
-            load_pretrained_state_dict(
+            ckpt = load_protocol_b_checkpoint_safe(
+                str(wifi_ckpt_path),
+                expected_split_protocol=wcfg.get("expected_split_protocol", "contiguous_guard"),
+                require_visible_only_scope=(frac < 1.0),
+            )
+            _apply_checkpoint_state_dict(
                 self.wifi_encoder,
+                ckpt,
                 str(wifi_ckpt_path),
                 required_prefixes=("backbone.", "density_head."),
-                expected_split_protocol=wcfg.get("expected_split_protocol", "contiguous_guard"),
             )
 
         # 3. Zone spatial attention query logits.
@@ -540,17 +662,26 @@ class PBDistillNet(nn.Module):
         distill_losses: List[torch.Tensor] = []
         eff_lambda_distill = 0.0 if self.method_variant == "pb_no_distill" else float(lambda_distill)
 
+        # Shared active visible context: exclude ALL pseudo-blind slots in this step so
+        # multi-camera masking (e.g. num_pseudo_blind=2) never lets masked cameras see each other!
+        masked_slot_set = {int(s) for s in pseudo_blind_slots}
+        active_slots = [i for i in range(len(self.visible_zones)) if i not in masked_slot_set]
+        if self.use_context and len(active_slots) == 0:
+            raise ValueError(
+                f"Cannot mask all {len(self.visible_zones)} visible cameras simultaneously "
+                "when use_context=True."
+            )
+        c_ctx_pb, alpha_pb = self._compute_context(e_vis_all, m_vis_all, y_vis, active_slots)
+
         for k_slot in pseudo_blind_slots:
-            active_slots = [i for i in range(len(self.visible_zones)) if i != k_slot]
-            c_ctx, alpha = self._compute_context(e_vis_all, m_vis_all, y_vis, active_slots)
-            e_k = e_vis_all[k_slot]
-            m_k = m_vis_all[k_slot]
-            y_hat_k = self._predict_zone(e_k, m_k, c_ctx, alpha)
-            pb_cnt_losses.append(F.l1_loss(y_hat_k, visible_targets[:, k_slot]))
+            e_k = e_vis_all[int(k_slot)]
+            m_k = m_vis_all[int(k_slot)]
+            y_hat_k = self._predict_zone(e_k, m_k, c_ctx_pb, alpha_pb)
+            pb_cnt_losses.append(F.l1_loss(y_hat_k, visible_targets[:, int(k_slot)]))
 
             if eff_lambda_distill > 0.0:
-                p_k = self.distill_proj(torch.cat([e_k, c_ctx], dim=-1))
-                cos = F.cosine_similarity(p_k, f_vis[:, k_slot].detach(), dim=-1, eps=1e-8)
+                p_k = self.distill_proj(torch.cat([e_k, c_ctx_pb], dim=-1))
+                cos = F.cosine_similarity(p_k, f_vis[:, int(k_slot)].detach(), dim=-1, eps=1e-8)
                 distill_losses.append((1.0 - cos).mean())
 
         loss_pb_cnt = torch.stack(pb_cnt_losses).mean()
@@ -806,11 +937,16 @@ class HDANetLowLabelNet(nn.Module):
         self.lenet = DetectionLeNet(output_size=5, use_attention=use_wifi_attn)
         if wifi_ckpt_path:
             required_prefixes = ("conv1.", "conv2.", "tse.") if use_wifi_attn else ("conv1.", "conv2.")
-            load_pretrained_state_dict(
+            ckpt = load_protocol_b_checkpoint_safe(
+                str(wifi_ckpt_path),
+                expected_split_protocol=wcfg.get("expected_split_protocol", "contiguous_guard"),
+                require_visible_only_scope=(frac < 1.0),
+            )
+            _apply_checkpoint_state_dict(
                 self.lenet,
+                ckpt,
                 str(wifi_ckpt_path),
                 required_prefixes=required_prefixes,
-                expected_split_protocol=wcfg.get("expected_split_protocol", "contiguous_guard"),
             )
 
         # Frozen visible camera backbones.

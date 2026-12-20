@@ -15,6 +15,7 @@ Key guarantees:
 
 from __future__ import annotations
 
+import math
 from functools import partial
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -30,6 +31,7 @@ from src.data.label_budget_datamodule import (
 )
 from src.models.components.pseudoblind_distill import (
     VALID_METHOD_VARIANTS,
+    compute_pair_cancel_metrics,
     count_trainable_parameters,
 )
 
@@ -117,7 +119,10 @@ class PseudoBlindLitModule(LightningModule):
         compile: bool = False,
     ) -> None:
         super().__init__()
-        if method_variant not in VALID_METHOD_VARIANTS or method_variant == "ratecount_zero_label":
+        if method_variant not in VALID_METHOD_VARIANTS or method_variant in (
+            "ratecount_zero_label",
+            "ratecount_uniform_approx",
+        ):
             raise ValueError(
                 f"PseudoBlindLitModule requires a neural method_variant, got {method_variant!r}."
             )
@@ -129,9 +134,11 @@ class PseudoBlindLitModule(LightningModule):
         frac = validate_blind_label_frac(blind_label_frac)
         bp_resolved, vis_resolved = resolve_zone_split(blind_pair, visible_zones)
         eff_lambda_distill = 0.0 if method_variant == "pb_no_distill" else float(lambda_distill)
-        if num_pseudo_blind < 1 or num_pseudo_blind > len(vis_resolved):
+        uses_context = bool(getattr(net, "use_context", False))
+        max_pb = len(vis_resolved) - 1 if uses_context else len(vis_resolved)
+        if num_pseudo_blind < 1 or num_pseudo_blind > max_pb:
             raise ValueError(
-                f"num_pseudo_blind must be in [1, {len(vis_resolved)}], got {num_pseudo_blind}."
+                f"num_pseudo_blind must be in [1, {max_pb}], got {num_pseudo_blind}."
             )
 
         # Cross-check net metadata against module contract.
@@ -205,6 +212,11 @@ class PseudoBlindLitModule(LightningModule):
             return list(range(n_vis))
         perm = torch.randperm(n_vis, generator=self._pb_rng)[:k]
         return [int(i) for i in perm.tolist()]
+
+    def on_train_epoch_start(self) -> None:
+        dm = getattr(self._trainer, "datamodule", None) if getattr(self, "_trainer", None) is not None else None
+        if dm is not None and hasattr(dm, "set_train_epoch"):
+            dm.set_train_epoch(int(self.current_epoch))
 
     def training_step(self, batch: Dict[str, torch.Tensor], batch_idx: int) -> torch.Tensor:
         del batch_idx
@@ -280,13 +292,19 @@ class PseudoBlindLitModule(LightningModule):
             ).mean().item()
         )
         blind_d_mae = float(sum(per_zone_mae[i] for i in self.blind_indices))
-        cancel_pct = float(100.0 * (1.0 - total_mae / max(sum_zone_mae, 1e-12)))
+        cancel_metrics = compute_pair_cancel_metrics(
+            u_mae=blind_u_mae,
+            d_mae=blind_d_mae,
+            s_mae=sum_zone_mae,
+            t_mae=total_mae,
+        )
 
         self.log("test/U", blind_u_mae, prog_bar=True)
         self.log("test/D", blind_d_mae, prog_bar=False)
         self.log("test/S", sum_zone_mae, prog_bar=True)
         self.log("test/T", total_mae, prog_bar=True)
-        self.log("test/cancel_pct", cancel_pct, prog_bar=False)
+        self.log("test/cancel_pct", cancel_metrics["cancel_pct"], prog_bar=False)
+        self.log("test/scene_cancel_pct", cancel_metrics["scene_cancel_pct"], prog_bar=False)
 
         self._test_preds.clear()
         self._test_targets.clear()
@@ -298,7 +316,101 @@ class PseudoBlindLitModule(LightningModule):
                 checkpoint[key] = _sanitize_ckpt_tree(checkpoint[key])
         checkpoint["pb_rng_state"] = self._pb_rng.get_state()
 
+    def _validate_resume_contract(self, checkpoint: Dict[str, Any]) -> None:
+        """Strictly refuse resuming from a checkpoint whose budget/pair/method contract mismatches."""
+        raw_hp = checkpoint.get("hyper_parameters")
+        if not isinstance(raw_hp, (dict, DictConfig)) or not raw_hp:
+            raise ValueError(
+                "Zero-leakage resume guard: checkpoint is missing required Route 2 "
+                "hyper_parameters contract metadata."
+            )
+        hp = to_native(raw_hp)
+        required_keys = (
+            "method_variant",
+            "blind_pair",
+            "visible_zones",
+            "split_protocol",
+            "blind_label_frac",
+            "sampling_mode",
+        )
+        missing = [k for k in required_keys if k not in hp or hp[k] is None]
+        if missing:
+            raise ValueError(
+                f"Zero-leakage resume guard: checkpoint hyper_parameters missing keys {missing}."
+            )
+
+        if str(hp["method_variant"]) != self.method_variant:
+            raise ValueError(
+                f"Zero-leakage resume guard: method_variant mismatch "
+                f"(checkpoint={hp['method_variant']!r} != current={self.method_variant!r})."
+            )
+        if str(hp["split_protocol"]) != self.split_protocol:
+            raise ValueError(
+                f"Zero-leakage resume guard: split_protocol mismatch "
+                f"(checkpoint={hp['split_protocol']!r} != current={self.split_protocol!r})."
+            )
+        if [int(x) for x in hp["blind_pair"]] != self.blind_pair:
+            raise ValueError(
+                f"Zero-leakage resume guard: blind_pair mismatch "
+                f"(checkpoint={hp['blind_pair']!r} != current={self.blind_pair!r})."
+            )
+        if [int(x) for x in hp["visible_zones"]] != self.visible_zones:
+            raise ValueError(
+                f"Zero-leakage resume guard: visible_zones order mismatch "
+                f"(checkpoint={hp['visible_zones']!r} != current={self.visible_zones!r})."
+            )
+        if not math.isclose(
+            float(hp["blind_label_frac"]), self.blind_label_frac, rel_tol=0.0, abs_tol=1e-9
+        ):
+            raise ValueError(
+                f"Zero-leakage resume guard: blind_label_frac mismatch "
+                f"(checkpoint={hp['blind_label_frac']!r} != current={self.blind_label_frac!r}). "
+                "Refusing cross-budget resume (e.g. 1.0 -> 0.10)."
+            )
+        if str(hp["sampling_mode"]) != self.sampling_mode:
+            raise ValueError(
+                f"Zero-leakage resume guard: sampling_mode mismatch "
+                f"(checkpoint={hp['sampling_mode']!r} != current={self.sampling_mode!r})."
+            )
+
+        # Cross-check datamodule_hyper_parameters when recorded in checkpoint.
+        raw_dm_hp = checkpoint.get("datamodule_hyper_parameters")
+        if isinstance(raw_dm_hp, (dict, DictConfig)) and raw_dm_hp:
+            dm_hp = to_native(raw_dm_hp)
+            if "blind_pair" in dm_hp and [int(x) for x in dm_hp["blind_pair"]] != self.blind_pair:
+                raise ValueError(
+                    f"Zero-leakage resume guard: datamodule blind_pair mismatch "
+                    f"(checkpoint={dm_hp['blind_pair']!r} != current={self.blind_pair!r})."
+                )
+            if (
+                "visible_zones" in dm_hp
+                and dm_hp["visible_zones"] is not None
+                and [int(x) for x in dm_hp["visible_zones"]] != self.visible_zones
+            ):
+                raise ValueError(
+                    f"Zero-leakage resume guard: datamodule visible_zones mismatch "
+                    f"(checkpoint={dm_hp['visible_zones']!r} != current={self.visible_zones!r})."
+                )
+            if "split_protocol" in dm_hp and str(dm_hp["split_protocol"]) != self.split_protocol:
+                raise ValueError(
+                    f"Zero-leakage resume guard: datamodule split_protocol mismatch "
+                    f"(checkpoint={dm_hp['split_protocol']!r} != current={self.split_protocol!r})."
+                )
+            if "blind_label_frac" in dm_hp and not math.isclose(
+                float(dm_hp["blind_label_frac"]), self.blind_label_frac, rel_tol=0.0, abs_tol=1e-9
+            ):
+                raise ValueError(
+                    f"Zero-leakage resume guard: datamodule blind_label_frac mismatch "
+                    f"(checkpoint={dm_hp['blind_label_frac']!r} != current={self.blind_label_frac!r})."
+                )
+            if "sampling_mode" in dm_hp and str(dm_hp["sampling_mode"]) != self.sampling_mode:
+                raise ValueError(
+                    f"Zero-leakage resume guard: datamodule sampling_mode mismatch "
+                    f"(checkpoint={dm_hp['sampling_mode']!r} != current={self.sampling_mode!r})."
+                )
+
     def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
+        self._validate_resume_contract(checkpoint)
         rng_state = checkpoint.get("pb_rng_state")
         if isinstance(rng_state, torch.Tensor):
             self._pb_rng.set_state(rng_state.to(torch.uint8).cpu())

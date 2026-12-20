@@ -8,6 +8,15 @@ task_name: "proto_b_r2_hdanet_lowlabel"
 tags: ["proto_b", "route2", "hdanet_lowlabel"]
 test: True
 
+# External camera checkpoint list; camera IDs are resolved from filenames (e.g. resnet_v3 / resnet34_v3).
+# Override via either `video_ckpts=[...]` or `model.net.video_config.pretrained_list=[...]`.
+video_ckpts:
+  - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v1_proto_b.pth"
+  - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v2_proto_b.pth"
+  - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v3_proto_b.pth"
+  - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v4_proto_b.pth"
+  - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v5_proto_b.pth"
+
 data:
   split_protocol: "contiguous_guard"
   blind_pair: [1, 2]
@@ -59,12 +68,7 @@ model:
       expected_split_protocol: "contiguous_guard"
       use_attention: true
     video_config:
-      pretrained_list:
-        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v1_proto_b.pth"
-        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v2_proto_b.pth"
-        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v3_proto_b.pth"
-        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v4_proto_b.pth"
-        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v5_proto_b.pth"
+      pretrained_list: ${video_ckpts}
       expected_split_protocol: "contiguous_guard"
       use_attention: true
       freeze: true
@@ -75,6 +79,7 @@ trainer:
   check_val_every_n_epoch: 1
 
 callbacks:
+  wdm_visualizer: null
   model_checkpoint:
     _target_: src.callbacks.warmup_callbacks.WarmupModelCheckpoint
     monitor: "val/pseudo_blind_mae"

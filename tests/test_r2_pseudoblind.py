@@ -34,11 +34,13 @@ from hydra.core.global_hydra import GlobalHydra
 from omegaconf import OmegaConf
 
 from scripts.eval_r2_pseudoblind import (
+    compute_r2_metrics,
     evaluate_module_on_datamodule,
     evaluate_ratecount_from_arrays,
+    resolve_and_validate_hydra_contract,
     validate_checkpoint_contract,
 )
-from scripts.pretrain_proto_b_camera import pretrain_single_camera
+from scripts.pretrain_proto_b_camera import pretrain_single_camera, split_internal_train_val
 from src.callbacks.warmup_callbacks import WarmupModelCheckpoint
 from src.data.label_budget_datamodule import (
     LabelBudgetDataModule,
@@ -51,9 +53,12 @@ from src.models.components.pseudoblind_distill import (
     PBDistillNet,
     SharedSpatialWiFiEncoder,
     WiFiOnlyLowLabelNet,
+    compute_pair_cancel_metrics,
     count_trainable_parameters,
+    load_protocol_b_checkpoint_safe,
 )
 from src.models.pseudoblind_module import PseudoBlindLitModule
+from src.utils.instantiators import instantiate_callbacks
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -298,6 +303,7 @@ def test_zero_label_ratecount_1e9_bitwise_identity() -> None:
         targets_eval=data_clean["labels_test"],
         blind_pair=[1, 2],
         visible_zones=[3, 4, 5],
+        method_variant="ratecount_uniform_approx",
     )
     res_b, preds_b = evaluate_ratecount_from_arrays(
         wifi_train=data_corrupt["wifi_train"],
@@ -306,6 +312,7 @@ def test_zero_label_ratecount_1e9_bitwise_identity() -> None:
         targets_eval=data_corrupt["labels_test"],
         blind_pair=[1, 2],
         visible_zones=[3, 4, 5],
+        method_variant="ratecount_uniform_approx",
     )
     assert float(np.max(np.abs(preds_a - preds_b))) == 0.0
     assert res_a["U"] == res_b["U"]
@@ -313,7 +320,7 @@ def test_zero_label_ratecount_1e9_bitwise_identity() -> None:
     assert res_a["T"] == res_b["T"]
     assert res_a["zero_leakage_verified"] is True
 
-    # Also check visible-mask mode
+    # Standard ratecount_zero_label requires a visible spatial mask
     vis_mask = np.zeros((140, 80), dtype=np.float32)
     vis_mask[:70, :] = 1.0
     res_m, _ = evaluate_ratecount_from_arrays(
@@ -701,25 +708,26 @@ def test_lightning_weights_only_roundtrip_resume_and_eval(tmp_path: Path) -> Non
 
 def test_pretrain_proto_b_camera_compat(tmp_path: Path) -> None:
     rng = np.random.default_rng(7)
-    x_tr = rng.uniform(0.0, 1.0, size=(2, 3, 80, 160)).astype(np.float32)
-    y_tr = rng.integers(0, 5, size=(2, 1)).astype(np.float32)
+    x_tr = rng.uniform(0.0, 1.0, size=(4, 3, 80, 160)).astype(np.float32)
+    y_tr = rng.integers(0, 5, size=(4, 1)).astype(np.float32)
     res = pretrain_single_camera(
         cam_id=1,
         x_train=x_tr,
         y_train=y_tr,
-        x_val=x_tr,
-        y_val=y_tr,
-        x_test=x_tr,
-        y_test=y_tr,
         output_dir=tmp_path,
         epochs=1,
         batch_size=2,
         seed=42,
         min_select_epoch=1,
+        select_mode="internal_val",
         device=torch.device("cpu"),
     )
     ckpt_path = res["ckpt_path"]
     assert Path(ckpt_path).exists()
+    assert res["outer_val_test_touched"] is False
+    # Must load strictly with weights_only=True!
+    raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    assert raw["split_protocol"] == "contiguous_guard"
     models, frozen = load_video_backbones(
         video_config={
             "pretrained_list": [ckpt_path],
@@ -781,6 +789,7 @@ def test_hydra_experiment_configs_compose(exp_name: str) -> None:
     assert cfg.data.split_protocol == "contiguous_guard"
     assert list(cfg.data.blind_pair) == [1, 2]
     assert cfg.callbacks.model_checkpoint.monitor == "val/pseudo_blind_mae"
+    assert cfg.callbacks.wdm_visualizer is None
     assert cfg.model.net._target_
 
     # Verify every key in cfg.data and cfg.model.net matches target __init__ signature.
@@ -792,3 +801,530 @@ def test_hydra_experiment_configs_compose(exp_name: str) -> None:
         cfg_keys = set(section.keys()) - {"_target_"}
         unexpected = cfg_keys - valid_params
         assert not unexpected, f"Unexpected kwargs for {target}: {sorted(unexpected)}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Codex R1 Regression Tests (5 P0 + 5 P1 + P2-1)
+# ---------------------------------------------------------------------------
+
+
+def test_r1_p0_1_production_callbacks_no_wdm_visualizer_val_smoke(tmp_path: Path) -> None:
+    """P0-1: Production callbacks must exclude WDMVisualizer and pass val sanity batch cleanly."""
+    GlobalHydra.instance().clear()
+    with initialize_config_dir(version_base="1.3", config_dir=str(REPO_ROOT / "configs")):
+        cfg = compose(
+            config_name="train.yaml",
+            overrides=["experiment=proto_b_r2_pb_distill", f"paths.output_dir={tmp_path.as_posix()}"],
+        )
+    callbacks = instantiate_callbacks(cfg.callbacks)
+    assert all(cb.__class__.__name__ != "WDMVisualizer" for cb in callbacks)
+
+    data = _make_synthetic_data(n_train=4, n_val=4, n_test=4, seed=17)
+    dm = _build_dm(data, blind_pair=[1, 2], blind_label_frac=0.10, batch_size=4)
+    net = _build_net("pb_distill", blind_pair=[1, 2], blind_label_frac=0.10)
+    module = PseudoBlindLitModule(
+        net=net,
+        method_variant="pb_distill",
+        blind_pair=[1, 2],
+        visible_zones=[3, 4, 5],
+        blind_label_frac=0.10,
+        sampling_mode="contiguous_survey",
+        split_protocol="contiguous_guard",
+    )
+    # Reuse instantiated production callbacks, redirecting checkpoint dir to tmp_path.
+    for cb in callbacks:
+        if hasattr(cb, "dirpath"):
+            cb.dirpath = str(tmp_path / "ckpts")
+    trainer = pl.Trainer(
+        max_epochs=1,
+        accelerator="cpu",
+        logger=False,
+        enable_progress_bar=True,
+        enable_model_summary=False,
+        callbacks=callbacks,
+    )
+    trainer.fit(model=module, datamodule=dm)
+
+
+def test_r1_p0_2_resume_contract_blocks_cross_budget_and_pair(tmp_path: Path) -> None:
+    """P0-2: on_load_checkpoint must reject 1.0->0.10, cross-pair, visible_zones, and missing contract."""
+    data = _make_synthetic_data(n_train=4, n_val=2, n_test=2, seed=19)
+    dm_full = _build_dm(data, blind_pair=[1, 2], blind_label_frac=1.0, batch_size=4)
+    net_full = _build_net("wifi_only_lowlabel", blind_pair=[1, 2], blind_label_frac=1.0)
+    mod_full = PseudoBlindLitModule(
+        net=net_full,
+        method_variant="wifi_only_lowlabel",
+        blind_pair=[1, 2],
+        visible_zones=[3, 4, 5],
+        blind_label_frac=1.0,
+        sampling_mode="contiguous_survey",
+        split_protocol="contiguous_guard",
+    )
+    ckpt_cb = WarmupModelCheckpoint(
+        dirpath=str(tmp_path / "full_ckpts"),
+        monitor="val/pseudo_blind_mae",
+        save_top_k=1,
+        save_last=True,
+        min_epoch=0,
+    )
+    trainer_full = pl.Trainer(
+        max_epochs=1,
+        accelerator="cpu",
+        logger=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        callbacks=[ckpt_cb],
+    )
+    trainer_full.fit(model=mod_full, datamodule=dm_full)
+    full_last = ckpt_cb.last_model_path
+
+    # 1.0 -> 0.10 resume MUST fail!
+    dm_low = _build_dm(data, blind_pair=[1, 2], blind_label_frac=0.10, batch_size=4)
+    net_low = _build_net("wifi_only_lowlabel", blind_pair=[1, 2], blind_label_frac=0.10)
+    mod_low = PseudoBlindLitModule(
+        net=net_low,
+        method_variant="wifi_only_lowlabel",
+        blind_pair=[1, 2],
+        visible_zones=[3, 4, 5],
+        blind_label_frac=0.10,
+        sampling_mode="contiguous_survey",
+        split_protocol="contiguous_guard",
+    )
+    trainer_low = pl.Trainer(
+        max_epochs=2,
+        accelerator="cpu",
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+    )
+    with pytest.raises(ValueError, match="blind_label_frac"):
+        trainer_low.fit(model=mod_low, datamodule=dm_low, ckpt_path=full_last)
+
+    # Cross blind_pair, visible_zones order, and missing hyper_parameters MUST fail!
+    ckpt_obj = torch.load(full_last, map_location="cpu", weights_only=True)
+    net_bp = _build_net("wifi_only_lowlabel", blind_pair=[4, 5], blind_label_frac=1.0)
+    mod_bp = PseudoBlindLitModule(
+        net=net_bp,
+        method_variant="wifi_only_lowlabel",
+        blind_pair=[4, 5],
+        visible_zones=[1, 2, 3],
+        blind_label_frac=1.0,
+        sampling_mode="contiguous_survey",
+        split_protocol="contiguous_guard",
+    )
+    with pytest.raises(ValueError, match="blind_pair"):
+        mod_bp.on_load_checkpoint(ckpt_obj)
+
+    net_ord = _build_net(
+        "wifi_only_lowlabel", blind_pair=[1, 2], visible_zones=[3, 5, 4], blind_label_frac=1.0
+    )
+    mod_ord = PseudoBlindLitModule(
+        net=net_ord,
+        method_variant="wifi_only_lowlabel",
+        blind_pair=[1, 2],
+        visible_zones=[3, 5, 4],
+        blind_label_frac=1.0,
+        sampling_mode="contiguous_survey",
+        split_protocol="contiguous_guard",
+    )
+    with pytest.raises(ValueError, match="visible_zones"):
+        mod_ord.on_load_checkpoint(ckpt_obj)
+
+    with pytest.raises(ValueError, match="missing required"):
+        mod_full.on_load_checkpoint({"state_dict": {}})
+
+    # Same-config resume MUST succeed!
+    trainer_ok = pl.Trainer(
+        max_epochs=2,
+        accelerator="cpu",
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+    )
+    trainer_ok.fit(model=mod_full, datamodule=dm_full, ckpt_path=full_last)
+
+
+def test_r1_p0_3_hydra_cli_checkpoint_three_way_contract() -> None:
+    """P0-3: CLI --blind-pair 1 2 with -o data.blind_pair=[4,5] or wrong visible order must fail."""
+    GlobalHydra.instance().clear()
+    with initialize_config_dir(version_base="1.3", config_dir=str(REPO_ROOT / "configs")):
+        cfg = compose(
+            config_name="train.yaml",
+            overrides=["experiment=proto_b_r2_pb_distill", "data.blind_pair=[4,5]"],
+        )
+    with pytest.raises(ValueError, match="CLI/Hydra contract mismatch"):
+        resolve_and_validate_hydra_contract(
+            cfg=cfg,
+            cli_method_variant="pb_distill",
+            cli_blind_pair=[1, 2],
+        )
+
+    GlobalHydra.instance().clear()
+    with initialize_config_dir(version_base="1.3", config_dir=str(REPO_ROOT / "configs")):
+        cfg_ok = compose(
+            config_name="train.yaml",
+            overrides=["experiment=proto_b_r2_pb_distill", "data.visible_zones=[3,5,4]"],
+        )
+    with pytest.raises(ValueError, match="visible_zones"):
+        resolve_and_validate_hydra_contract(
+            cfg=cfg_ok,
+            cli_method_variant="pb_distill",
+            cli_visible_zones=[3, 4, 5],
+        )
+
+    # Checkpoint visible_zones order mismatch must raise ValueError.
+    with pytest.raises(ValueError, match="visible_zones"):
+        validate_checkpoint_contract(
+            {
+                "split_protocol": "contiguous_guard",
+                "method_variant": "pb_distill",
+                "blind_pair": [1, 2],
+                "visible_zones": [3, 4, 5],
+                "blind_label_frac": 0.10,
+            },
+            expected_blind_pair=[1, 2],
+            expected_visible_zones=[3, 5, 4],
+            expected_split_protocol="contiguous_guard",
+            expected_blind_label_frac=0.10,
+            expected_method_variant="pb_distill",
+        )
+
+
+def test_r1_p0_4_low_label_val_eval_visible_only_zero_leakage() -> None:
+    """P0-4: Low-label val evaluation succeeds without GT identity crash and masks blind metrics."""
+    data_clean = _make_synthetic_data(n_train=6, n_val=4, n_test=4, seed=29)
+    data_corrupt = copy.deepcopy(data_clean)
+    data_corrupt["labels_val"][:, :2] = 1e9
+
+    dm_clean = _build_dm(data_clean, blind_pair=[1, 2], blind_label_frac=0.10, batch_size=4)
+    dm_corrupt = _build_dm(data_corrupt, blind_pair=[1, 2], blind_label_frac=0.10, batch_size=4)
+
+    torch.manual_seed(12)
+    net = _build_net("wifi_only_lowlabel", blind_pair=[1, 2], blind_label_frac=0.10)
+    mod = PseudoBlindLitModule(
+        net=net,
+        method_variant="wifi_only_lowlabel",
+        blind_pair=[1, 2],
+        visible_zones=[3, 4, 5],
+        blind_label_frac=0.10,
+        sampling_mode="contiguous_survey",
+        split_protocol="contiguous_guard",
+    )
+    res_a, preds_a, _ = evaluate_module_on_datamodule(mod, dm_clean, split="val")
+    res_b, preds_b, _ = evaluate_module_on_datamodule(mod, dm_corrupt, split="val")
+
+    assert res_a["eval_scope"] == "val_visible_only_zero_leakage"
+    assert res_a["gt_identity_verified"] is False
+    assert np.isfinite(res_a["pseudo_blind_val_mae"])
+    for key in ("U", "D", "S", "T", "Cancel%", "cancel_ratio", "scene_cancel_pct"):
+        assert res_a[key] is None
+    assert res_a["per_zone"]["S1"] is None and res_a["per_zone"]["S2"] is None
+    assert np.isfinite(res_a["per_zone"]["S3"])
+    assert res_a["pseudo_blind_val_mae"] == res_b["pseudo_blind_val_mae"]
+    assert float(np.max(np.abs(preds_a - preds_b))) == 0.0
+
+
+def test_r1_p0_5_pair_aware_cancel_pct_exact_values() -> None:
+    """P0-5: Verify Cancel% = 100*(D-U)/D on e=[2,-2,1,3,1] for all 3 blind pairs."""
+    targets = np.zeros((1, 5), dtype=np.float64)
+    preds = np.array([[2.0, -2.0, 1.0, 3.0, 1.0]], dtype=np.float64)
+
+    expected = [
+        ([1, 2], [3, 4, 5], 0.0, 4.0, 100.0),
+        ([4, 5], [1, 2, 3], 4.0, 4.0, 0.0),
+        ([2, 3], [1, 4, 5], 1.0, 3.0, 100.0 * (3.0 - 1.0) / 3.0),
+    ]
+    for bp, vis, exp_u, exp_d, exp_cancel in expected:
+        res = compute_r2_metrics(preds, targets, blind_pair=bp, visible_zones=vis)
+        assert abs(res["U"] - exp_u) < 1e-12
+        assert abs(res["D"] - exp_d) < 1e-12
+        assert abs(res["Cancel%"] - exp_cancel) < 1e-9
+        assert abs(res["scene_cancel_pct"] - 100.0 * (9.0 - 5.0) / 9.0) < 1e-9
+
+    zero_d = compute_pair_cancel_metrics(u_mae=0.0, d_mae=0.0, s_mae=0.0, t_mae=0.0)
+    assert zero_d["cancel_pct"] == 0.0
+    assert zero_d["scene_cancel_pct"] == 0.0
+
+
+def test_r1_p1_1_camera_pretrain_never_uses_outer_val_test(tmp_path: Path) -> None:
+    """P1-1: pretrain_single_camera uses only internal train split; outer val/test are unreachable."""
+    rng = np.random.default_rng(101)
+    x_tr = rng.uniform(0.0, 1.0, size=(10, 3, 80, 160)).astype(np.float32)
+    y_tr = rng.integers(0, 8, size=(10, 1)).astype(np.float32)
+    tr_sub, guard_sub, va_sub = split_internal_train_val(len(x_tr), internal_val_frac=0.2, guard_size=2)
+    assert len(set(tr_sub.tolist()) & set(va_sub.tolist())) == 0
+    assert len(guard_sub) >= 0
+
+    res_a = pretrain_single_camera(
+        cam_id=2,
+        x_train=x_tr,
+        y_train=y_tr,
+        output_dir=tmp_path / "run_a",
+        epochs=2,
+        batch_size=4,
+        seed=42,
+        min_select_epoch=1,
+        select_mode="internal_val",
+    )
+    res_b = pretrain_single_camera(
+        cam_id=2,
+        x_train=x_tr,
+        y_train=y_tr,
+        output_dir=tmp_path / "run_b",
+        epochs=2,
+        batch_size=4,
+        seed=42,
+        min_select_epoch=1,
+        select_mode="internal_val",
+    )
+    ckpt_a = torch.load(res_a["ckpt_path"], map_location="cpu", weights_only=True)
+    ckpt_b = torch.load(res_b["ckpt_path"], map_location="cpu", weights_only=True)
+    assert res_a["best_epoch"] == res_b["best_epoch"]
+    assert ckpt_a["outer_val_test_touched"] is False
+    for k in ckpt_a["model"]:
+        assert torch.max(torch.abs(ckpt_a["model"][k] - ckpt_b["model"][k])).item() == 0.0
+
+
+def test_r1_p1_2_multi_pseudo_blind_masks_all_selected_slots() -> None:
+    """P1-2: num_pseudo_blind=2 ([0,1]) must exclude BOTH 0 and 1 from active context."""
+    data = _make_synthetic_data(n_train=4, n_val=2, n_test=2, seed=41)
+    dm = _build_dm(data, blind_pair=[1, 2], blind_label_frac=0.10, batch_size=4)
+    batch = next(iter(dm.train_dataloader()))
+
+    net = _build_net("pb_distill", blind_pair=[1, 2], blind_label_frac=0.10)
+    net.eval()
+
+    # Spy on _compute_context to verify active_slots == [2] for masked [0, 1].
+    seen_active: List[List[int]] = []
+    orig_ctx = net._compute_context
+
+    def spy_ctx(e_vis_all, m_vis_all, y_vis, active_slots):
+        seen_active.append(list(active_slots))
+        return orig_ctx(e_vis_all, m_vis_all, y_vis, active_slots)
+
+    net._compute_context = spy_ctx
+    net.compute_training_losses(
+        wifi=batch["wifi"],
+        video=batch["video"],
+        visible_targets=batch["visible_targets"],
+        blind_targets=batch["blind_targets"],
+        blind_label_mask=batch["blind_label_mask"],
+        pseudo_blind_slots=[0, 1],
+        lambda_distill=0.5,
+    )
+    # First call is shared pseudo-blind context -> must be strictly [2]!
+    assert seen_active[0] == [2]
+
+    # Also verify num_pseudo_blind=3 rejected for context-enabled pb_distill.
+    with pytest.raises(ValueError, match="num_pseudo_blind"):
+        PseudoBlindLitModule(
+            net=net,
+            method_variant="pb_distill",
+            blind_pair=[1, 2],
+            visible_zones=[3, 4, 5],
+            blind_label_frac=0.10,
+            num_pseudo_blind=3,
+        )
+
+    # Perturbing slot 1 camera video must produce 0.0 diff on slot 0 pseudo-blind loss!
+    net2 = _build_net("pb_distill", blind_pair=[1, 2], blind_label_frac=0.10)
+    net2.eval()
+    vid_mod = batch["video"].clone()
+    vid_mod[:, 3:6] = vid_mod[:, 3:6] * 5.0 + 2.0  # slot 1 channels
+    # Replace slot 1 visual target feature influence by checking loss_pb_cnt with slot [0] only under [0,1] mask
+    out_orig = net2.compute_training_losses(
+        wifi=batch["wifi"],
+        video=batch["video"],
+        visible_targets=batch["visible_targets"],
+        blind_targets=batch["blind_targets"],
+        blind_label_mask=batch["blind_label_mask"],
+        pseudo_blind_slots=[0, 1],
+        lambda_distill=0.0,
+    )
+    # Direct active-context invariance check on _compute_context with active_slots=[2]
+    with torch.no_grad():
+        y1, _ = net2._extract_visible_outputs(batch["video"])
+        y2, _ = net2._extract_visible_outputs(vid_mod)
+        f_w, rho_w = net2.wifi_encoder(batch["wifi"])
+        z_m, _ = net2.get_spatial_masks()
+        e_l, m_l = zip(*[net2._pool_mask(f_w, rho_w, z_m[z]) for z in net2.visible_zones])
+        c1, a1 = net2._compute_context(list(e_l), list(m_l), y1, [2])
+        c2, a2 = net2._compute_context(list(e_l), list(m_l), y2, [2])
+    assert torch.max(torch.abs(c1 - c2)).item() == 0.0
+    assert torch.max(torch.abs(a1 - a2)).item() == 0.0
+    assert torch.isfinite(out_orig["loss"])
+
+
+def test_r1_p1_3_ratecount_exact_formula_and_mask_required() -> None:
+    """P1-3: ratecount_zero_label must require mask and produce exact U=16.0 on [2,8] example."""
+    w_tr = np.array([[[[2.0, 8.0]]]], dtype=np.float32)
+    w_ev = np.array([[[[2.0, 8.0]]]], dtype=np.float32)
+    vis_y_tr = np.array([[1.0, 2.0, 1.0]], dtype=np.float32)  # sum = 4.0
+    t_ev = np.array([[10.0, 6.0, 1.0, 2.0, 1.0]], dtype=np.float32)  # true U = 16.0
+    vis_mask = np.array([[1.0, 0.0]], dtype=np.float32)
+
+    with pytest.raises(ValueError, match="requires a visible spatial mask"):
+        evaluate_ratecount_from_arrays(
+            wifi_train=w_tr,
+            vis_targets_train=vis_y_tr,
+            wifi_eval=w_ev,
+            targets_eval=t_ev,
+            blind_pair=[1, 2],
+            visible_zones=[3, 4, 5],
+            visible_spatial_mask=None,
+            method_variant="ratecount_zero_label",
+        )
+
+    res, preds = evaluate_ratecount_from_arrays(
+        wifi_train=w_tr,
+        vis_targets_train=vis_y_tr,
+        wifi_eval=w_ev,
+        targets_eval=t_ev,
+        blind_pair=[1, 2],
+        visible_zones=[3, 4, 5],
+        visible_spatial_mask=vis_mask,
+        method_variant="ratecount_zero_label",
+    )
+    assert abs(float(preds[0, 0] + preds[0, 1]) - 16.0) < 1e-12
+    assert abs(res["U"] - 0.0) < 1e-12
+
+
+def test_r1_p1_4_epoch_seeded_sampler_exact_resume_order(tmp_path: Path) -> None:
+    """P1-4: Continuous epoch 1 and resumed-from-last epoch 1 must see identical batch indices."""
+    data = _make_synthetic_data(n_train=8, n_val=4, n_test=4, seed=61)
+
+    class _IndexRecordingLitModule(PseudoBlindLitModule):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.epoch_indices: Dict[int, List[int]] = {}
+
+        def training_step(self, batch, batch_idx):
+            ep = int(self.current_epoch)
+            self.epoch_indices.setdefault(ep, []).extend(
+                [int(x) for x in batch["sample_index"].detach().cpu().tolist()]
+            )
+            return super().training_step(batch, batch_idx)
+
+    # Continuous 2 epochs
+    dm_cont = _build_dm(data, blind_pair=[1, 2], blind_label_frac=0.10, batch_size=4)
+    dm_cont.hparams["shuffle_train"] = True
+    dm_cont.hparams["shuffle_seed"] = 777
+    mod_cont = _IndexRecordingLitModule(
+        net=_build_net("wifi_only_lowlabel", blind_pair=[1, 2], blind_label_frac=0.10),
+        method_variant="wifi_only_lowlabel",
+        blind_pair=[1, 2],
+        visible_zones=[3, 4, 5],
+        blind_label_frac=0.10,
+    )
+    t_cont = pl.Trainer(
+        max_epochs=2,
+        accelerator="cpu",
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+    )
+    t_cont.fit(model=mod_cont, datamodule=dm_cont)
+
+    # Split 1 + 1 resume
+    dm_1 = _build_dm(data, blind_pair=[1, 2], blind_label_frac=0.10, batch_size=4)
+    dm_1.hparams["shuffle_train"] = True
+    dm_1.hparams["shuffle_seed"] = 777
+    mod_1 = _IndexRecordingLitModule(
+        net=_build_net("wifi_only_lowlabel", blind_pair=[1, 2], blind_label_frac=0.10),
+        method_variant="wifi_only_lowlabel",
+        blind_pair=[1, 2],
+        visible_zones=[3, 4, 5],
+        blind_label_frac=0.10,
+    )
+    cb = WarmupModelCheckpoint(
+        dirpath=str(tmp_path / "ep_ckpts"),
+        monitor="val/pseudo_blind_mae",
+        save_top_k=1,
+        save_last=True,
+        min_epoch=0,
+    )
+    t_1 = pl.Trainer(
+        max_epochs=1,
+        accelerator="cpu",
+        logger=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        callbacks=[cb],
+    )
+    t_1.fit(model=mod_1, datamodule=dm_1)
+    last_ckpt = cb.last_model_path
+
+    dm_2 = _build_dm(data, blind_pair=[1, 2], blind_label_frac=0.10, batch_size=4)
+    dm_2.hparams["shuffle_train"] = True
+    dm_2.hparams["shuffle_seed"] = 777
+    mod_2 = _IndexRecordingLitModule(
+        net=_build_net("wifi_only_lowlabel", blind_pair=[1, 2], blind_label_frac=0.10),
+        method_variant="wifi_only_lowlabel",
+        blind_pair=[1, 2],
+        visible_zones=[3, 4, 5],
+        blind_label_frac=0.10,
+    )
+    t_2 = pl.Trainer(
+        max_epochs=2,
+        accelerator="cpu",
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+    )
+    t_2.fit(model=mod_2, datamodule=dm_2, ckpt_path=last_ckpt)
+
+    assert mod_1.epoch_indices[0] == mod_cont.epoch_indices[0]
+    assert mod_2.epoch_indices[1] == mod_cont.epoch_indices[1]
+    assert mod_cont.epoch_indices[0] != mod_cont.epoch_indices[1]
+
+
+def test_r1_p1_5_safe_weights_only_load_and_legacy_fallback(tmp_path: Path) -> None:
+    """P1-5: Clean ckpt loads with weights_only=True (no warning); legacy ckpt warns & enforces protocol."""
+    clean_path = tmp_path / "clean_proto_b.pth"
+    torch.save({"model": {"w": torch.ones(2)}, "split_protocol": "contiguous_guard"}, clean_path)
+    obj = load_protocol_b_checkpoint_safe(str(clean_path), expected_split_protocol="contiguous_guard")
+    assert obj["split_protocol"] == "contiguous_guard"
+
+    legacy_path = tmp_path / "legacy_proto_b.pth"
+    torch.save(
+        {
+            "model": {"w": torch.ones(2)},
+            "split_protocol": "contiguous_guard",
+            "legacy_cfg": OmegaConf.create({"milestones": [5]}),
+        },
+        legacy_path,
+    )
+    with pytest.warns(UserWarning, match="weights_only=False"):
+        leg_obj = load_protocol_b_checkpoint_safe(
+            str(legacy_path), expected_split_protocol="contiguous_guard"
+        )
+    assert leg_obj["split_protocol"] == "contiguous_guard"
+
+
+@pytest.mark.parametrize(
+    "exp_name",
+    [
+        "proto_b_r2_pb_distill",
+        "proto_b_r2_pb_no_distill",
+        "proto_b_r2_pb_no_context",
+        "proto_b_r2_hdanet_lowlabel",
+        "proto_b_r2_zero_label",
+    ],
+)
+def test_r1_p2_1_video_ckpts_override_alias(exp_name: str) -> None:
+    """P2-1: Top-level video_ckpts=[...] override works cleanly without '+' prefix."""
+    GlobalHydra.instance().clear()
+    with initialize_config_dir(version_base="1.3", config_dir=str(REPO_ROOT / "configs")):
+        cfg = compose(
+            config_name="train.yaml",
+            overrides=[f"experiment={exp_name}", "video_ckpts=[cam_v1.pth,cam_v2.pth,cam_v3.pth]"],
+        )
+    assert list(cfg.model.net.video_config.pretrained_list) == [
+        "cam_v1.pth",
+        "cam_v2.pth",
+        "cam_v3.pth",
+    ]

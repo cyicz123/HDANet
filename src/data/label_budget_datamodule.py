@@ -21,13 +21,13 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Mapping
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 from lightning import LightningDataModule
 from omegaconf import DictConfig, ListConfig, OmegaConf
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 
 from src.data.fusion_datamodule import (
     BLOCK_SIZE,
@@ -196,6 +196,30 @@ def sample_blind_label_mask(
         pos = int(rng.integers(lo, min(hi, n)))
         mask[pos] = True
     return mask
+
+
+class EpochSeededRandomSampler(Sampler[int]):
+    """Deterministic per-epoch random permutation sampler derived from ``(base_seed, epoch)``.
+
+    Ensures continuous training and epoch-boundary resume from ``last.ckpt`` produce identical
+    batch index sequences on every epoch without touching global RNG state.
+    """
+
+    def __init__(self, num_samples: int, base_seed: int = 42, epoch: int = 0) -> None:
+        self.num_samples = int(num_samples)
+        self.base_seed = int(base_seed)
+        self.epoch = int(epoch)
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __iter__(self) -> Iterator[int]:
+        gen = torch.Generator(device="cpu")
+        gen.manual_seed(self.base_seed + self.epoch * 1_000_003)
+        return iter(torch.randperm(self.num_samples, generator=gen).tolist())
+
+    def __len__(self) -> int:
+        return self.num_samples
 
 
 class LabelBudgetDataset(Dataset):
@@ -390,6 +414,8 @@ class LabelBudgetDataModule(LightningDataModule):
         self.train_blind_label_mask: Optional[np.ndarray] = None
         self.batch_size_per_device: int = int(batch_size)
         self._from_arrays: bool = False
+        self._train_sampler: Optional[EpochSeededRandomSampler] = None
+        self._train_epoch: int = 0
 
     @classmethod
     def from_arrays(
@@ -558,24 +584,35 @@ class LabelBudgetDataModule(LightningDataModule):
             te_idx=te_idx,
         )
 
-    def _make_train_generator(self) -> Optional[torch.Generator]:
-        if not bool(self.hparams["shuffle_train"]):
-            return None
-        gen = torch.Generator()
-        gen.manual_seed(int(self.hparams["shuffle_seed"]))
-        return gen
+    def set_train_epoch(self, epoch: int) -> None:
+        """Advance deterministic train sampler epoch for exact resume reproducibility."""
+        self._train_epoch = int(epoch)
+        if self._train_sampler is not None:
+            self._train_sampler.set_epoch(self._train_epoch)
 
     def train_dataloader(self) -> DataLoader[Any]:
         if self.data_train is None:
             raise RuntimeError("Train dataset not initialized. Call setup() first.")
-        shuffle = bool(self.hparams["shuffle_train"])
+        if bool(self.hparams["shuffle_train"]):
+            self._train_sampler = EpochSeededRandomSampler(
+                num_samples=len(self.data_train),
+                base_seed=int(self.hparams["shuffle_seed"]),
+                epoch=self._train_epoch,
+            )
+            return DataLoader(
+                dataset=self.data_train,
+                batch_size=self.batch_size_per_device,
+                num_workers=int(self.hparams["num_workers"]),
+                pin_memory=bool(self.hparams["pin_memory"]),
+                sampler=self._train_sampler,
+                shuffle=False,
+            )
         return DataLoader(
             dataset=self.data_train,
             batch_size=self.batch_size_per_device,
             num_workers=int(self.hparams["num_workers"]),
             pin_memory=bool(self.hparams["pin_memory"]),
-            shuffle=shuffle,
-            generator=self._make_train_generator(),
+            shuffle=False,
         )
 
     def val_dataloader(self) -> DataLoader[Any]:
