@@ -720,3 +720,55 @@ def test_eval_offline_seed_propagation(tmp_path: Path, monkeypatch: pytest.Monke
     res_legacy_override = _run(legacy_ckpt, extra_overrides=["seed=77"])
     assert res_legacy_override["seed"] == 77
     assert res_legacy_override["seed_source"] == "hydra_override"
+
+    # 10) Regression (R2 P1): resuming via Trainer.fit(..., ckpt_path=parent_ckpt) must NOT let
+    #     parent's embedded seed=1337 clobber the current run's explicit seed=42 or seed=None.
+    for resume_seed in (42, None):
+        lit_resumed = FusionLitModule(
+            net=FusionNetRoleSeparated(wifi_cfg, video_cfg, fusion_cfg),
+            optimizer=partial(torch.optim.Adam, lr=1e-3),
+            scheduler=None,
+            compile=False,
+            loss_type="zone_l1_total",
+            lambda_total=0.2,
+        )
+        lit_resumed.set_train_seed(resume_seed)
+        resumed_dir = tmp_path / f"resumed_seed_{resume_seed}"
+        resumed_trainer = L.Trainer(
+            max_epochs=2,
+            accelerator="cpu",
+            devices=1,
+            logger=False,
+            enable_progress_bar=False,
+            enable_model_summary=False,
+            enable_checkpointing=False,
+            default_root_dir=str(resumed_dir),
+        )
+        resumed_trainer.fit(
+            lit_resumed,
+            train_dataloaders=dl_tiny,
+            val_dataloaders=dl_tiny,
+            ckpt_path=str(saved_ckpt),
+            weights_only=False,
+        )
+        resumed_ckpt = resumed_dir / "resumed.ckpt"
+        resumed_trainer.save_checkpoint(str(resumed_ckpt))
+        raw_resumed = torch.load(str(resumed_ckpt), map_location="cpu", weights_only=False)
+        assert "seed" in raw_resumed and raw_resumed["seed"] == resume_seed
+        res_resumed = _run(resumed_ckpt)
+        assert res_resumed["seed"] == resume_seed
+        assert res_resumed["seed_source"] == "checkpoint"
+
+    # Bare module with no explicit run seed still restores parent seed on load
+    lit_bare = FusionLitModule(
+        net=FusionNetRoleSeparated(wifi_cfg, video_cfg, fusion_cfg),
+        optimizer=None,
+        scheduler=None,
+        compile=False,
+        loss_type="zone_l1_total",
+        lambda_total=0.2,
+    )
+    lit_bare.on_load_checkpoint({"seed": 1337})
+    bare_payload: Dict = {}
+    lit_bare.on_save_checkpoint(bare_payload)
+    assert bare_payload["seed"] == 1337

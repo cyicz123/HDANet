@@ -211,7 +211,7 @@ class FusionLitModule(LightningModule):
             checkpoint["seed"] = self._train_seed
 
     def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
-        if "seed" in checkpoint:
+        if not getattr(self, "_train_seed_set", False) and "seed" in checkpoint:
             raw_seed = checkpoint["seed"]
             self._train_seed = int(raw_seed) if raw_seed is not None else None
             self._train_seed_set = True
