@@ -1,0 +1,39 @@
+_target_: src.data.causal_calib_datamodule.CausalCalibDataModule
+data_dir: ${paths.root_dir}/data/adca
+batch_size: 64
+num_workers: 0
+pin_memory: False
+shuffle_train: True
+
+# Split protocol: "contiguous_guard" (Protocol B) | "legacy_swap" (Protocol A)
+split_protocol: "contiguous_guard"
+legacy_val_is_none: False
+
+# Causal window settings
+window_len: 15
+pad_mode: "truncate_mask"
+
+# Data files (override wifi_file via CLI for bs1 / sw60 / R1_desmaps_raps)
+index_file: "trainidx15rand.mat"
+wifi_file: "des_maps_wifi_fz15_sigma2_bs1.mat"
+label_file: "gt_counts.mat"
+img_dir: "imgdata"
+
+# Camera & zone configuration
+fusion_video_scheme: 3
+video_list: [3, 5, 4, 2, 1]
+video_type_no: 3
+video_save_names: ["orig", "roi", "crop", "fg", "fgm"]
+
+# Frozen visible-camera unimodal checkpoints (override externally via CLI)
+video_ckpts:
+  - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v1_proto_b.pth"
+  - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v2_proto_b.pth"
+  - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v3_proto_b.pth"
+  - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v4_proto_b.pth"
+  - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v5_proto_b.pth"
+video_use_attention: True
+video_expected_split_protocol: "contiguous_guard"
+vis_preds_cache_path: null
+vis_extract_batch_size: 256
+vis_extract_device: "auto"

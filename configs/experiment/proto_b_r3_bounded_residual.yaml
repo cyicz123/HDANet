@@ -1,0 +1,49 @@
+# @package _global_
+
+defaults:
+  - override /data: causal_calib_data
+  - override /model: ridge_spillover
+
+task_name: "proto_b_r3_bounded_residual"
+tags: ["proto_b", "r3", "bounded_residual"]
+test: True
+
+model:
+  net:
+    mode: "bounded_residual"
+    encoder_type: "cnn"
+    use_spillover_sink: true
+    use_zone_gain: true
+    delta_max: 0.25
+
+data:
+  split_protocol: "contiguous_guard"
+  legacy_val_is_none: False
+  wifi_file: "des_maps_wifi_fz15_sigma2_bs1.mat"
+  window_len: 15
+  pad_mode: "truncate_mask"
+
+trainer:
+  min_epochs: 20
+  max_epochs: 200
+  check_val_every_n_epoch: 1
+
+callbacks:
+  wdm_visualizer: null
+  model_checkpoint:
+    _target_: src.callbacks.warmup_callbacks.WarmupModelCheckpoint
+    monitor: "val/blind_d_mae"
+    mode: "min"
+    save_top_k: 1
+    save_last: True
+    min_epoch: 10
+  early_stopping:
+    _target_: src.callbacks.warmup_callbacks.WarmupEarlyStopping
+    monitor: "val/blind_d_mae"
+    patience: 50
+    mode: "min"
+    min_epoch: 10
+
+logger:
+  tensorboard:
+    name: "proto_b_r3_bounded_residual"

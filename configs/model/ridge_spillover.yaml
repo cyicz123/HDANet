@@ -1,0 +1,56 @@
+_target_: src.models.ridge_calib_module.RidgeCalibLitModule
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 0.01
+  weight_decay: 0.0001
+
+scheduler:
+  _target_: torch.optim.lr_scheduler.SequentialLR
+  _partial_: true
+  schedulers:
+    - _target_: torch.optim.lr_scheduler.LinearLR
+      _partial_: true
+      start_factor: 0.1
+      end_factor: 1.0
+      total_iters: 5
+    - _target_: torch.optim.lr_scheduler.CosineAnnealingLR
+      _partial_: true
+      T_max: 195
+      eta_min: 1e-5
+  milestones: [5]
+
+net:
+  _target_: src.models.components.ridge_spillover_calib.SpilloverRidgeCalibNet
+  mode: "pure_physics"
+  encoder_type: "cnn"
+  use_spillover_sink: true
+  use_zone_gain: true
+  learn_ridge_params: true
+  visible_residual: false
+  visible_res_max: 0.5
+  delta_max: 0.25
+  gamma: 0.9
+  init_lambda_r: 1.0
+  init_alpha_0: 1.0
+  alpha_min: 1e-4
+  alpha_max: 100.0
+  mask_temp: 1.0
+  mass_eps: 1e-6
+  fusion_video_scheme: ${data.fusion_video_scheme}
+  video_list: ${data.video_list}
+  output_size: 5
+  feat_channels: 16
+  res_hidden_dim: 32
+  blackbox_hidden_dim: 32
+
+compile: false
+loss_vis_weight: 1.0
+loss_blind_weight: 1.0
+lambda_tv: 0.01
+lambda_ent: 0.0
+lambda_alpha_smooth: 0.05
+split_protocol: ${data.split_protocol}
+window_len: ${data.window_len}
+pad_mode: ${data.pad_mode}
