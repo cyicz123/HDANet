@@ -153,6 +153,23 @@ def compute_r3_metrics(
     }
 
 
+_CONTRACT_INT_KEYS = ("window_len", "fusion_video_scheme", "output_size", "feat_channels", "res_hidden_dim", "blackbox_hidden_dim")
+_CONTRACT_BOOL_KEYS = ("use_spillover_sink", "use_zone_gain", "learn_ridge_params", "visible_residual")
+_CONTRACT_FLOAT_KEYS = ("gamma", "mask_temp", "alpha_min", "alpha_max", "mass_eps", "delta_max", "visible_res_max")
+_CONTRACT_STR_KEYS = ("split_protocol", "pad_mode", "mode", "encoder_type")
+_CONTRACT_LIST_KEYS = ("video_list", "seen_indices", "unseen_indices")
+
+
+def _resolve_cli_wifi_file(wifi_file: str) -> str:
+    """Resolve explicit directory-prefixed relative paths against CWD; keep bare names relative to data_dir."""
+    raw = Path(wifi_file)
+    if raw.is_absolute():
+        return str(raw)
+    if len(raw.parts) > 1 or "/" in wifi_file or "\\" in wifi_file:
+        return str(raw.resolve())
+    return wifi_file
+
+
 def validate_checkpoint_contract(
     ckpt: Dict[str, Any],
     datamodule: CausalCalibDataModule,
@@ -162,42 +179,67 @@ def validate_checkpoint_contract(
     expected_window_len: Optional[int] = None,
     expected_use_spillover_sink: Optional[bool] = None,
 ) -> None:
-    """Strictly validate checkpoint hyper_parameters against model, datamodule, and CLI guards."""
+    """Strictly validate every inference-affecting checkpoint parameter against config and CLI guards."""
     validate_datamodule_model_contract(datamodule, model)
-    ckpt_hp = to_native_python(ckpt.get("hyper_parameters") or {})
+    ckpt_hp = to_native_python(
+        ckpt.get("r3_eval_contract") or ckpt.get("hyper_parameters") or {}
+    )
     dm_hp = to_native_python(dict(datamodule.hparams))
     net = model.net  # type: ignore[attr-defined]
+    actual_contract = to_native_python(
+        model.build_eval_contract()  # type: ignore[attr-defined]
+        if hasattr(model, "build_eval_contract")
+        else net.get_eval_contract()
+    )
+    actual_contract["split_protocol"] = str(dm_hp["split_protocol"])
+    actual_contract["window_len"] = int(dm_hp["window_len"])
+    actual_contract["pad_mode"] = str(dm_hp["pad_mode"])
+    actual_contract["video_list"] = [int(x) for x in dm_hp["video_list"]]
+    actual_contract["fusion_video_scheme"] = int(dm_hp["fusion_video_scheme"])
 
-    checks = [
-        ("split_protocol", ckpt_hp.get("split_protocol"), dm_hp.get("split_protocol")),
-        ("window_len", ckpt_hp.get("window_len"), dm_hp.get("window_len")),
-        ("video_list", ckpt_hp.get("video_list"), dm_hp.get("video_list")),
-        ("fusion_video_scheme", ckpt_hp.get("fusion_video_scheme"), dm_hp.get("fusion_video_scheme")),
-        ("use_spillover_sink", ckpt_hp.get("use_spillover_sink"), bool(net.use_spillover_sink)),
-        ("mode", ckpt_hp.get("mode"), str(net.mode)),
-        ("encoder_type", ckpt_hp.get("encoder_type"), str(net.encoder_type)),
-    ]
-    for name, ckpt_val, actual_val in checks:
-        if ckpt_val is None:
-            raise ValueError(f"Checkpoint hyper_parameters missing required contract key '{name}'.")
-        if name == "video_list":
-            if [int(x) for x in ckpt_val] != [int(x) for x in actual_val]:
-                raise ValueError(
-                    f"Checkpoint contract mismatch for '{name}': ckpt={ckpt_val} != config={actual_val}"
-                )
-        elif name in ("window_len", "fusion_video_scheme"):
-            if int(ckpt_val) != int(actual_val):
-                raise ValueError(
-                    f"Checkpoint contract mismatch for '{name}': ckpt={ckpt_val} != config={actual_val}"
-                )
-        elif name == "use_spillover_sink":
-            if bool(ckpt_val) != bool(actual_val):
-                raise ValueError(
-                    f"Checkpoint contract mismatch for '{name}': ckpt={ckpt_val} != config={actual_val}"
-                )
-        elif str(ckpt_val) != str(actual_val):
+    for name in _CONTRACT_STR_KEYS:
+        if name not in ckpt_hp or ckpt_hp[name] is None:
+            raise ValueError(f"Checkpoint contract missing required key '{name}'.")
+        if str(ckpt_hp[name]) != str(actual_contract[name]):
             raise ValueError(
-                f"Checkpoint contract mismatch for '{name}': ckpt={ckpt_val!r} != config={actual_val!r}"
+                f"Checkpoint contract mismatch for '{name}': ckpt={ckpt_hp[name]!r} != config={actual_contract[name]!r}"
+            )
+
+    for name in _CONTRACT_INT_KEYS:
+        if name not in ckpt_hp or ckpt_hp[name] is None:
+            raise ValueError(f"Checkpoint contract missing required key '{name}'.")
+        if int(ckpt_hp[name]) != int(actual_contract[name]):
+            raise ValueError(
+                f"Checkpoint contract mismatch for '{name}': ckpt={ckpt_hp[name]} != config={actual_contract[name]}"
+            )
+
+    for name in _CONTRACT_BOOL_KEYS:
+        if name not in ckpt_hp or ckpt_hp[name] is None:
+            raise ValueError(f"Checkpoint contract missing required key '{name}'.")
+        if bool(ckpt_hp[name]) != bool(actual_contract[name]):
+            raise ValueError(
+                f"Checkpoint contract mismatch for '{name}': ckpt={ckpt_hp[name]} != config={actual_contract[name]}"
+            )
+
+    for name in _CONTRACT_FLOAT_KEYS:
+        if name not in ckpt_hp or ckpt_hp[name] is None:
+            raise ValueError(f"Checkpoint contract missing required key '{name}'.")
+        if not math.isclose(
+            float(ckpt_hp[name]),
+            float(actual_contract[name]),
+            rel_tol=1e-9,
+            abs_tol=1e-12,
+        ):
+            raise ValueError(
+                f"Checkpoint contract mismatch for '{name}': ckpt={ckpt_hp[name]!r} != config={actual_contract[name]!r}"
+            )
+
+    for name in _CONTRACT_LIST_KEYS:
+        if name not in ckpt_hp or ckpt_hp[name] is None:
+            raise ValueError(f"Checkpoint contract missing required key '{name}'.")
+        if [int(x) for x in ckpt_hp[name]] != [int(x) for x in actual_contract[name]]:
+            raise ValueError(
+                f"Checkpoint contract mismatch for '{name}': ckpt={ckpt_hp[name]} != config={actual_contract[name]}"
             )
 
     if expected_split_protocol is not None and str(ckpt_hp["split_protocol"]) != str(expected_split_protocol):
@@ -305,6 +347,11 @@ def _run_split_eval(
             vis_preds_window=vis_win,
             window_valid_mask=valid_mask,
             window_timestamps=win_ts,
+            prev_wifi_frame=batch["prev_wifi_frame"].to(device) if "prev_wifi_frame" in batch else None,
+            prev_vis_preds_frame=batch["prev_vis_preds_frame"].to(device) if "prev_vis_preds_frame" in batch else None,
+            prev_window_valid_mask=batch["prev_window_valid_mask"].to(device) if "prev_window_valid_mask" in batch else None,
+            prev_window_timestamps=batch["prev_window_timestamps"].to(device) if "prev_window_timestamps" in batch else None,
+            has_prev_t=batch["has_prev_t"].to(device) if "has_prev_t" in batch else None,
         )
         preds_list.append(out["preds"].detach().cpu().numpy())
         targets_list.append(batch["target"].numpy())
@@ -371,22 +418,34 @@ def _run_split_eval(
 
 
 def evaluate_r3_checkpoint(args: argparse.Namespace) -> Dict[str, Any]:
-    project_root = rootutils.find_root(indicator=".project-root")
+    project_root = rootutils.find_root(search_from=__file__, indicator=".project-root")
     config_dir = str(project_root / "configs")
 
     overrides = list(args.override or [])
     if args.experiment:
         overrides = [f"experiment={args.experiment}"] + overrides
     if args.data_dir:
-        overrides.append(f"data.data_dir='{Path(args.data_dir).as_posix()}'")
+        overrides.append(f"data.data_dir='{Path(args.data_dir).resolve().as_posix()}'")
+    resolved_r1_dir: Optional[Path] = None
+    resolved_r1_mats: List[Path] = []
+    if args.r1_wifi_dir:
+        resolved_r1_dir = Path(args.r1_wifi_dir).resolve()
+        if not resolved_r1_dir.is_dir():
+            raise FileNotFoundError(f"R1 WiFi directory not found: {resolved_r1_dir}")
+        resolved_r1_mats = sorted(p.resolve() for p in resolved_r1_dir.glob("*.mat"))
+        if not resolved_r1_mats:
+            raise FileNotFoundError(f"No .mat files found in R1 WiFi directory: {resolved_r1_dir}")
+
     if args.wifi_file:
-        overrides.append(f"data.wifi_file='{Path(args.wifi_file).as_posix()}'" if ("/" in args.wifi_file or "\\" in args.wifi_file) else f"data.wifi_file={args.wifi_file}")
-    elif args.r1_wifi_dir:
-        r1_candidates = sorted(Path(args.r1_wifi_dir).glob("*.mat"))
-        if r1_candidates:
-            overrides.append(f"data.wifi_file='{r1_candidates[0].as_posix()}'")
+        wf_resolved = _resolve_cli_wifi_file(args.wifi_file)
+        if Path(wf_resolved).is_absolute() or "/" in wf_resolved or "\\" in wf_resolved:
+            overrides.append(f"data.wifi_file='{Path(wf_resolved).as_posix()}'")
+        else:
+            overrides.append(f"data.wifi_file={wf_resolved}")
+    elif resolved_r1_mats:
+        overrides.append(f"data.wifi_file='{resolved_r1_mats[0].as_posix()}'")
     if args.vis_preds_cache:
-        overrides.append(f"data.vis_preds_cache_path='{Path(args.vis_preds_cache).as_posix()}'")
+        overrides.append(f"data.vis_preds_cache_path='{Path(args.vis_preds_cache).resolve().as_posix()}'")
     if args.batch_size is not None:
         overrides.append(f"data.batch_size={int(args.batch_size)}")
 
@@ -425,16 +484,9 @@ def evaluate_r3_checkpoint(args: argparse.Namespace) -> Dict[str, Any]:
     datamodule.prepare_data()
     datamodule.setup(stage=args.split)
 
-    if args.r1_wifi_dir:
-        r1_dir = Path(args.r1_wifi_dir)
-        if not r1_dir.is_dir():
-            raise FileNotFoundError(f"R1 WiFi directory not found: {r1_dir}")
-        mat_files = sorted(r1_dir.glob("*.mat"))
-        if not mat_files:
-            raise FileNotFoundError(f"No .mat files found in R1 WiFi directory: {r1_dir}")
-
+    if resolved_r1_dir is not None:
         r1_results: Dict[str, Any] = {}
-        for mat_path in mat_files:
+        for mat_path in resolved_r1_mats:
             datamodule.reload_wifi(str(mat_path))
             npz_out = None
             if args.save_preds_npz:
@@ -464,7 +516,7 @@ def evaluate_r3_checkpoint(args: argparse.Namespace) -> Dict[str, Any]:
             "encoder_type": str(net.encoder_type),
             "use_spillover_sink": bool(net.use_spillover_sink),
             "use_zone_gain": bool(net.use_zone_gain),
-            "r1_wifi_dir": str(r1_dir),
+            "r1_wifi_dir": str(resolved_r1_dir),
             "r1_ap_dropout_results": r1_results,
         }
 

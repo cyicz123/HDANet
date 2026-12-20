@@ -14,7 +14,8 @@ model:
     encoder_type: "cnn"
     use_spillover_sink: true
     use_zone_gain: true
-    blackbox_hidden_dim: 32
+    # Equal-parameter baseline matched to bounded_residual (7,308 vs 7,330; +4.04% vs pure_physics 7,024)
+    blackbox_hidden_dim: 12
 
 data:
   split_protocol: "contiguous_guard"

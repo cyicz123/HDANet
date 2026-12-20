@@ -69,16 +69,10 @@ class RidgeCalibLitModule(LightningModule):
             self.unseen_indices: List[int] = [int(i) for i in self.net.unseen_indices]
             self.video_list: List[int] = [int(v) for v in self.net.video_list]
             self.fusion_video_scheme = int(self.net.fusion_video_scheme)
-            self.hparams["fusion_video_scheme"] = self.fusion_video_scheme
-            self.hparams["video_list"] = list(self.video_list)
-            self.hparams["output_size"] = self.output_size
-            self.hparams["mode"] = str(self.net.mode)
-            self.hparams["encoder_type"] = str(self.net.encoder_type)
-            self.hparams["use_spillover_sink"] = bool(self.net.use_spillover_sink)
-            self.hparams["use_zone_gain"] = bool(self.net.use_zone_gain)
-            self.hparams["learn_ridge_params"] = bool(self.net.learn_ridge_params)
-            self.hparams["seen_indices"] = list(self.seen_indices)
-            self.hparams["unseen_indices"] = list(self.unseen_indices)
+
+            contract = self.build_eval_contract()
+            for key, val in contract.items():
+                self.hparams[key] = to_native_python(val)
         else:
             self.output_size = 5
             self.seen_indices = [2, 4, 3]
@@ -90,6 +84,7 @@ class RidgeCalibLitModule(LightningModule):
 
         self.train_loss = MeanMetric()
         self.train_vis_l1 = MeanMetric()
+        self.train_vis_pred_l1 = MeanMetric()
         self.train_blind_l1 = MeanMetric()
         self.train_tv_loss = MeanMetric()
         self.train_ent_loss = MeanMetric()
@@ -98,6 +93,17 @@ class RidgeCalibLitModule(LightningModule):
 
         self.val_metrics = self._build_eval_metrics()
         self.test_metrics = self._build_eval_metrics()
+
+    def build_eval_contract(self) -> Dict[str, Any]:
+        """Collect all inference-affecting model and data hyperparameters as native Python types."""
+        contract: Dict[str, Any] = {
+            "split_protocol": str(self.hparams.split_protocol),
+            "window_len": int(self.hparams.window_len),
+            "pad_mode": str(self.hparams.pad_mode),
+        }
+        if self.net is not None and hasattr(self.net, "get_eval_contract"):
+            contract.update(to_native_python(self.net.get_eval_contract()))
+        return to_native_python(contract)
 
     def _sanitize_hparams(self) -> None:
         if hasattr(self, "_hparams") and self._hparams is not None:
@@ -128,6 +134,11 @@ class RidgeCalibLitModule(LightningModule):
         vis_preds_window: torch.Tensor,
         window_valid_mask: Optional[torch.Tensor] = None,
         window_timestamps: Optional[torch.Tensor] = None,
+        prev_wifi_frame: Optional[torch.Tensor] = None,
+        prev_vis_preds_frame: Optional[torch.Tensor] = None,
+        prev_window_valid_mask: Optional[torch.Tensor] = None,
+        prev_window_timestamps: Optional[torch.Tensor] = None,
+        has_prev_t: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         assert self.net is not None
         return self.net(
@@ -135,6 +146,11 @@ class RidgeCalibLitModule(LightningModule):
             vis_preds_window=vis_preds_window,
             window_valid_mask=window_valid_mask,
             window_timestamps=window_timestamps,
+            prev_wifi_frame=prev_wifi_frame,
+            prev_vis_preds_frame=prev_vis_preds_frame,
+            prev_window_valid_mask=prev_window_valid_mask,
+            prev_window_timestamps=prev_window_timestamps,
+            has_prev_t=has_prev_t,
         )
 
     def _compute_loss(
@@ -142,8 +158,15 @@ class RidgeCalibLitModule(LightningModule):
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         if len(self.seen_indices) > 0:
             vis_l1 = F.l1_loss(out["vis_wifi_preds"], targets[:, self.seen_indices])
+            if self.net is not None and bool(getattr(self.net, "visible_residual", False)):
+                vis_pred_l1 = F.l1_loss(
+                    out["preds"][:, self.seen_indices], targets[:, self.seen_indices]
+                )
+            else:
+                vis_pred_l1 = targets.new_tensor(0.0)
         else:
             vis_l1 = targets.new_tensor(0.0)
+            vis_pred_l1 = targets.new_tensor(0.0)
 
         if len(self.unseen_indices) > 0:
             blind_l1 = F.l1_loss(
@@ -157,7 +180,7 @@ class RidgeCalibLitModule(LightningModule):
         alpha_smooth = out["alpha_smooth_loss"]
 
         total_loss = (
-            float(self.hparams.loss_vis_weight) * vis_l1
+            float(self.hparams.loss_vis_weight) * (vis_l1 + vis_pred_l1)
             + float(self.hparams.loss_blind_weight) * blind_l1
             + float(self.hparams.lambda_tv) * tv_loss
             + float(self.hparams.lambda_ent) * ent_loss
@@ -165,6 +188,7 @@ class RidgeCalibLitModule(LightningModule):
         )
         return total_loss, {
             "vis_l1": vis_l1,
+            "vis_pred_l1": vis_pred_l1,
             "blind_l1": blind_l1,
             "tv_loss": tv_loss,
             "ent_loss": ent_loss,
@@ -180,6 +204,11 @@ class RidgeCalibLitModule(LightningModule):
             vis_preds_window=batch["vis_preds_window"],
             window_valid_mask=batch.get("window_valid_mask"),
             window_timestamps=batch.get("window_timestamps"),
+            prev_wifi_frame=batch.get("prev_wifi_frame"),
+            prev_vis_preds_frame=batch.get("prev_vis_preds_frame"),
+            prev_window_valid_mask=batch.get("prev_window_valid_mask"),
+            prev_window_timestamps=batch.get("prev_window_timestamps"),
+            has_prev_t=batch.get("has_prev_t"),
         )
         loss, parts = self._compute_loss(out, targets)
         return loss, parts, out, targets
@@ -195,6 +224,7 @@ class RidgeCalibLitModule(LightningModule):
         bsz = batch["target"].shape[0]
         self.train_loss.update(loss.detach(), weight=bsz)
         self.train_vis_l1.update(parts["vis_l1"].detach(), weight=bsz)
+        self.train_vis_pred_l1.update(parts["vis_pred_l1"].detach(), weight=bsz)
         self.train_blind_l1.update(parts["blind_l1"].detach(), weight=bsz)
         self.train_tv_loss.update(parts["tv_loss"].detach(), weight=bsz)
         self.train_ent_loss.update(parts["ent_loss"].detach(), weight=bsz)
@@ -203,6 +233,7 @@ class RidgeCalibLitModule(LightningModule):
 
         self.log("train/loss", self.train_loss, on_step=False, on_epoch=True, prog_bar=True)
         self.log("train/vis_l1", self.train_vis_l1, on_step=False, on_epoch=True)
+        self.log("train/vis_pred_l1", self.train_vis_pred_l1, on_step=False, on_epoch=True)
         self.log("train/blind_l1", self.train_blind_l1, on_step=False, on_epoch=True)
         self.log("train/tv_loss", self.train_tv_loss, on_step=False, on_epoch=True)
         self.log("train/ent_loss", self.train_ent_loss, on_step=False, on_epoch=True)
@@ -287,10 +318,11 @@ class RidgeCalibLitModule(LightningModule):
         self._log_eval_epoch_end("test", self.test_metrics)
 
     def on_save_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
-        """Ensure checkpoint metadata contains only native Python containers for weights_only=True."""
+        """Persist native-Python evaluation contract and ensure weights_only=True safety."""
         for key in ("hyper_parameters", "datamodule_hyper_parameters"):
             if key in checkpoint and checkpoint[key] is not None:
                 checkpoint[key] = to_native_python(checkpoint[key])
+        checkpoint["r3_eval_contract"] = self.build_eval_contract()
 
     def setup(self, stage: str) -> None:
         if self.hparams.compile and stage == "fit" and self.net is not None:

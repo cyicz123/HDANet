@@ -1,6 +1,9 @@
+import contextlib
+import hashlib
+import json
 import os
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import h5py
 import numpy as np
@@ -22,12 +25,15 @@ from src.data.fusion_datamodule import (
 )
 from src.models.components.detection_resnet import DetectionResNet34
 from src.models.components.pretrained_utils import (
+    _AuthorCompatPickleModule,
     _resolve_video_ckpt_path,
     freeze_module,
     load_pretrained_state_dict,
 )
 
 VALID_PAD_MODES = ("truncate_mask", "repeat_first")
+CACHE_VERSION = 2
+PRECISION_CONVENTION = "fp64_no_tf32_det"
 _LEGACY_VIDEO_RE = re.compile(r"^video_resnet(?:34)?_v\d+(?:_sa\.pth|_mae)")
 
 
@@ -50,6 +56,79 @@ def resolve_device(device_arg: str) -> torch.device:
     if device_arg == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(device_arg)
+
+
+@contextlib.contextmanager
+def _deterministic_no_tf32_context() -> Iterator[None]:
+    """Temporarily disable TF32 and force deterministic cuDNN; restore prior state on exit."""
+    cuda_matmul = getattr(getattr(torch.backends, "cuda", None), "matmul", None)
+    cudnn = getattr(torch.backends, "cudnn", None)
+
+    prev_matmul_tf32 = getattr(cuda_matmul, "allow_tf32", None) if cuda_matmul is not None else None
+    prev_cudnn_tf32 = getattr(cudnn, "allow_tf32", None) if cudnn is not None else None
+    prev_cudnn_det = getattr(cudnn, "deterministic", None) if cudnn is not None else None
+    prev_cudnn_bench = getattr(cudnn, "benchmark", None) if cudnn is not None else None
+
+    try:
+        if cuda_matmul is not None and prev_matmul_tf32 is not None:
+            cuda_matmul.allow_tf32 = False
+        if cudnn is not None:
+            if prev_cudnn_tf32 is not None:
+                cudnn.allow_tf32 = False
+            if prev_cudnn_det is not None:
+                cudnn.deterministic = True
+            if prev_cudnn_bench is not None:
+                cudnn.benchmark = False
+        yield
+    finally:
+        if cuda_matmul is not None and prev_matmul_tf32 is not None:
+            cuda_matmul.allow_tf32 = prev_matmul_tf32
+        if cudnn is not None:
+            if prev_cudnn_tf32 is not None:
+                cudnn.allow_tf32 = prev_cudnn_tf32
+            if prev_cudnn_det is not None:
+                cudnn.deterministic = prev_cudnn_det
+            if prev_cudnn_bench is not None:
+                cudnn.benchmark = prev_cudnn_bench
+
+
+def _file_sha256(path: str, chunk_size: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _file_fingerprint(path: str, full_hash_limit: int = 16 * 1024 * 1024) -> Dict[str, Any]:
+    """Fast content fingerprint: full SHA256 for small files, 3x64KB sampled SHA256 for large."""
+    size = int(os.path.getsize(path))
+    if size <= full_hash_limit:
+        return {"size": size, "mode": "full_sha256", "sha256": _file_sha256(path)}
+    sample = 64 * 1024
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for offset in (0, max(0, (size - sample) // 2), max(0, size - sample)):
+            f.seek(offset)
+            h.update(f.read(sample))
+    return {"size": size, "mode": "sampled_sha256", "sha256": h.hexdigest()}
+
+
+def _inspect_ckpt_split_protocol(ckpt_path: str) -> Optional[str]:
+    """Read split_protocol metadata from a camera checkpoint without mutating any model."""
+    ckpt = torch.load(
+        ckpt_path,
+        map_location="cpu",
+        weights_only=False,
+        pickle_module=_AuthorCompatPickleModule,
+    )
+    if isinstance(ckpt, dict):
+        proto = ckpt.get("split_protocol")
+        return str(proto) if proto is not None else None
+    return None
 
 
 def split_into_contiguous_blocks(indices: Sequence[int]) -> List[Tuple[int, int]]:
@@ -79,15 +158,28 @@ def build_causal_windows(
     window_len: int,
     pad_mode: str = "truncate_mask",
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build strictly intra-block causal windows ``[t - L + 1, ..., t]`` for each timestamp.
+    """Build strictly intra-block causal windows ``[t - L + 1, ..., t]`` for each timestamp."""
+    target_ts, win_ts, win_mask, _, _, _ = build_causal_window_pairs(
+        indices=indices, window_len=window_len, pad_mode=pad_mode
+    )
+    return target_ts, win_ts, win_mask
 
-    Returns:
-        target_timestamps: ``(N,)`` int64 array sorted in ascending chronological order.
-        window_timestamps: ``(N, L)`` int64 array guaranteed to stay within each sample's
-            own contiguous block and never exceed ``target_timestamps[i]``.
-        window_valid_mask: ``(N, L)`` float32 mask. Under ``truncate_mask``, padded slots
-            before ``block_start`` carry mask ``0.0``. Under ``repeat_first``, all slots
-            repeat ``block_start`` with mask ``1.0``.
+
+def build_causal_window_pairs(
+    indices: Sequence[int],
+    window_len: int,
+    pad_mode: str = "truncate_mask",
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build paired strictly intra-block causal windows of equal length ``L`` at ``t`` and ``t-1``.
+
+    For each timestamp ``t`` inside contiguous block ``[b_start, b_end]``:
+      - Current window covers ``[max(b_start, t - L + 1) .. t]`` (length ``L``).
+      - Previous window covers ``[max(b_start, t - L) .. t - 1]`` (length ``L``) when
+        ``t > b_start``, with ``has_prev_t[i] = True``.
+      - When ``t == b_start``, ``has_prev_t[i] = False`` and the previous window repeats
+        ``b_start`` with mask ``0.0`` (``truncate_mask``) or ``1.0`` (``repeat_first``).
+      - Both windows share the ``(L + 1)`` sequence ``[max(b_start, t - L) .. t]``, so
+        ``prev_win_ts[i]`` equals the first ``L`` entries and ``win_ts[i]`` the last ``L``.
     """
     L = int(window_len)
     if L < 1:
@@ -101,11 +193,18 @@ def build_causal_windows(
     target_ts = np.empty(total_n, dtype=np.int64)
     win_ts = np.empty((total_n, L), dtype=np.int64)
     win_mask = np.zeros((total_n, L), dtype=np.float32)
+    prev_win_ts = np.empty((total_n, L), dtype=np.int64)
+    prev_win_mask = np.zeros((total_n, L), dtype=np.float32)
+    has_prev_t = np.zeros(total_n, dtype=np.bool_)
 
     cursor = 0
     for b_start, b_end in blocks:
         for t in range(b_start, b_end + 1):
             target_ts[cursor] = t
+            has_prev = t > b_start
+            has_prev_t[cursor] = has_prev
+
+            # Current window ending at t: slots [t-L+1 .. t]
             for slot in range(L):
                 tau = t - (L - 1 - slot)
                 if tau < b_start:
@@ -114,9 +213,25 @@ def build_causal_windows(
                 else:
                     win_ts[cursor, slot] = tau
                     win_mask[cursor, slot] = 1.0
+
+            # Previous window ending at t-1: slots [t-L .. t-1] (strictly intra-block, length L)
+            if has_prev:
+                t_prev = t - 1
+                for slot in range(L):
+                    tau = t_prev - (L - 1 - slot)
+                    if tau < b_start:
+                        prev_win_ts[cursor, slot] = b_start
+                        prev_win_mask[cursor, slot] = 1.0 if pad_mode == "repeat_first" else 0.0
+                    else:
+                        prev_win_ts[cursor, slot] = tau
+                        prev_win_mask[cursor, slot] = 1.0
+            else:
+                prev_win_ts[cursor, :] = b_start
+                prev_win_mask[cursor, :] = 1.0 if pad_mode == "repeat_first" else 0.0
+
             cursor += 1
 
-    return target_ts, win_ts, win_mask
+    return target_ts, win_ts, win_mask, prev_win_ts, prev_win_mask, has_prev_t
 
 
 def load_wifi_array_compat(wifi_path: str) -> np.ndarray:
@@ -158,6 +273,44 @@ def validate_video_ckpt_protocol(
             )
 
 
+def resolve_and_validate_video_ckpts(
+    video_ckpts: Sequence[str],
+    visible_cameras: Sequence[int],
+    expected_split_protocol: Optional[str],
+) -> List[Dict[str, Any]]:
+    """Validate protocol guards and return structured metadata for each visible camera checkpoint."""
+    ckpt_list = [str(p) for p in video_ckpts]
+    if not ckpt_list:
+        raise ValueError("video_ckpts must be provided to validate frozen visible-camera anchors.")
+    validate_video_ckpt_protocol(ckpt_list, expected_split_protocol)
+
+    resolved_meta: List[Dict[str, Any]] = []
+    for cam_id in visible_cameras:
+        ckpt_path = _resolve_video_ckpt_path(
+            ckpt_list,
+            int(cam_id),
+            expected_split_protocol=expected_split_protocol,
+        )
+        if not os.path.exists(ckpt_path):
+            raise FileNotFoundError(f"Pretrained checkpoint not found: {ckpt_path}")
+        actual_proto = _inspect_ckpt_split_protocol(ckpt_path)
+        if expected_split_protocol and actual_proto != expected_split_protocol:
+            raise RuntimeError(
+                f"Split protocol mismatch for pretrained checkpoint {ckpt_path}: "
+                f"expected split_protocol={expected_split_protocol!r}, got {actual_proto!r}."
+            )
+        resolved_meta.append(
+            {
+                "camera_id": int(cam_id),
+                "path": os.path.abspath(ckpt_path),
+                "size": int(os.path.getsize(ckpt_path)),
+                "sha256": _file_sha256(ckpt_path),
+                "split_protocol": actual_proto,
+            }
+        )
+    return resolved_meta
+
+
 def load_frozen_video_models(
     video_ckpts: Sequence[str],
     visible_cameras: Sequence[int],
@@ -196,10 +349,52 @@ def load_frozen_video_models(
 
 
 @torch.no_grad()
+def predict_frozen_camera_frames(
+    model: DetectionResNet34,
+    frames: np.ndarray,
+    batch_size: int = 64,
+    device: Optional[Union[str, torch.device]] = None,
+) -> np.ndarray:
+    """Canonical deterministic ``fp64`` no-TF32 frozen inference shared by cache and live checks.
+
+    Running ``DetectionResNet34`` in ``torch.float64`` with TF32 disabled and deterministic
+    cuDNN eliminates batch-size-dependent TF32 / Winograd drift on A100 CUDA so cached and live
+    predictions match within ``< 1e-6`` across arbitrary batch sizes.
+    """
+    first_param = next(model.parameters())
+    orig_device = first_param.device
+    orig_dtype = first_param.dtype
+    dev = torch.device(device) if device is not None else orig_device
+
+    num_t = int(frames.shape[0])
+    step = max(1, int(batch_size))
+    preds_chunks: List[np.ndarray] = []
+
+    with _deterministic_no_tf32_context():
+        try:
+            freeze_module(model)
+            model.to(device=dev, dtype=torch.float64)
+            for start in range(0, num_t, step):
+                chunk = torch.from_numpy(
+                    np.ascontiguousarray(frames[start : start + step])
+                ).to(device=dev, dtype=torch.float64)
+                pred = model(chunk).reshape(-1).detach().cpu().to(torch.float32).numpy()
+                preds_chunks.append(pred)
+        finally:
+            model.to(device=orig_device, dtype=orig_dtype)
+            freeze_module(model)
+
+    out = np.concatenate(preds_chunks, axis=0) if preds_chunks else np.empty((0,), dtype=np.float32)
+    if not np.isfinite(out).all():
+        raise RuntimeError("Non-finite values detected in frozen camera predictions.")
+    return out
+
+
+@torch.no_grad()
 def extract_visible_camera_predictions(
     full_videos_by_cam: Sequence[np.ndarray],
     models: Sequence[DetectionResNet34],
-    batch_size: int = 256,
+    batch_size: int = 64,
     device: Union[str, torch.device] = "cpu",
 ) -> np.ndarray:
     """Pre-extract unimodal frozen visible-camera predictions shaped ``(T, K)`` in float32."""
@@ -219,16 +414,12 @@ def extract_visible_camera_predictions(
             raise ValueError(
                 f"Video camera index {k} length {vid_arr.shape[0]} != expected {num_t}."
             )
-        freeze_module(model)
-        model.to(dev)
-        preds_chunks: List[np.ndarray] = []
-        for start in range(0, num_t, max(1, int(batch_size))):
-            chunk = torch.from_numpy(
-                np.ascontiguousarray(vid_arr[start : start + batch_size])
-            ).to(device=dev, dtype=torch.float32)
-            pred = model(chunk).reshape(-1).detach().cpu().numpy()
-            preds_chunks.append(pred)
-        out[:, k] = np.concatenate(preds_chunks, axis=0)
+        out[:, k] = predict_frozen_camera_frames(
+            model=model,
+            frames=vid_arr,
+            batch_size=batch_size,
+            device=dev,
+        )
 
     if not np.isfinite(out).all():
         raise RuntimeError("Non-finite values detected in extracted visible-camera predictions.")
@@ -243,24 +434,127 @@ def verify_vis_anchor_parity(
     timestamps: Sequence[int],
     device: Union[str, torch.device] = "cpu",
 ) -> float:
-    """Compare cached frozen visual predictions against live ``DetectionResNet34`` forward."""
+    """Compare cached frozen visual predictions against live canonical ``DetectionResNet34`` forward."""
     ts = np.asarray(timestamps, dtype=np.int64)
     if ts.size == 0:
         raise ValueError("timestamps must be non-empty.")
     dev = torch.device(device)
     max_diff = 0.0
     for k, (vid_arr, model) in enumerate(zip(full_videos_by_cam, models)):
-        freeze_module(model)
-        model.to(dev)
-        inp = torch.from_numpy(np.ascontiguousarray(vid_arr[ts])).to(
-            device=dev, dtype=torch.float32
+        live = predict_frozen_camera_frames(
+            model=model,
+            frames=vid_arr[ts],
+            batch_size=len(ts),
+            device=dev,
         )
-        live = model(inp).reshape(-1).detach().cpu().numpy()
         cached = np.asarray(cached_vis_preds[ts, k], dtype=np.float32)
         diff = float(np.max(np.abs(live - cached)))
         if diff > max_diff:
             max_diff = diff
     return max_diff
+
+
+def save_vis_anchor_cache(
+    cache_path: str,
+    anchors: np.ndarray,
+    metadata: Dict[str, Any],
+) -> None:
+    """Persist frozen visible-camera anchors alongside strict UTF-8 JSON provenance metadata."""
+    if not str(cache_path).endswith(".npz"):
+        raise ValueError(
+            f"vis_preds_cache_path must end with '.npz' for metadata-verified caching, got {cache_path!r}"
+        )
+    parent = os.path.dirname(os.path.abspath(cache_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    meta_bytes = np.frombuffer(
+        json.dumps(metadata, sort_keys=True).encode("utf-8"), dtype=np.uint8
+    )
+    np.savez(
+        cache_path,
+        anchors=np.asarray(anchors, dtype=np.float32),
+        meta_json=meta_bytes,
+    )
+
+
+def load_and_verify_vis_anchor_cache(
+    cache_path: str,
+    expected_metadata: Dict[str, Any],
+    expected_shape: Tuple[int, int],
+) -> np.ndarray:
+    """Load and strictly validate a structured visual anchor cache; fail closed on any mismatch."""
+    try:
+        loaded = np.load(cache_path, allow_pickle=False)
+    except Exception as exc:
+        raise ValueError(
+            f"Failed to load visual anchor cache at {cache_path!r} with allow_pickle=False: {exc}"
+        ) from exc
+
+    if not isinstance(loaded, np.lib.npyio.NpzFile):
+        raise ValueError(
+            f"Visual anchor cache {cache_path!r} lacks structured metadata (bare array cache rejected)."
+        )
+
+    with loaded as npz:
+        if "anchors" not in npz.files or "meta_json" not in npz.files:
+            raise ValueError(
+                f"Visual anchor cache {cache_path!r} is missing required 'anchors' or 'meta_json' keys."
+            )
+        meta_raw = bytes(np.asarray(npz["meta_json"], dtype=np.uint8).tolist()).decode("utf-8")
+        actual_meta = json.loads(meta_raw)
+        anchors = np.asarray(npz["anchors"], dtype=np.float32)
+
+    if not isinstance(actual_meta, dict):
+        raise ValueError(f"Visual anchor cache metadata at {cache_path!r} is not a JSON object.")
+
+    required_keys = (
+        "cache_version",
+        "visible_cameras",
+        "split_protocol",
+        "video_expected_split_protocol",
+        "video_type_no",
+        "video_prefix",
+        "video_use_attention",
+        "index_file",
+        "index_sha256",
+        "num_timesteps",
+        "precision_convention",
+        "video_ckpts",
+        "video_sources",
+    )
+    for key in required_keys:
+        if key not in actual_meta:
+            raise ValueError(
+                f"Visual anchor cache {cache_path!r} missing required metadata field '{key}'."
+            )
+        if key == "video_ckpts":
+            act_ckpts = actual_meta[key]
+            exp_ckpts = expected_metadata[key]
+            if len(act_ckpts) != len(exp_ckpts):
+                raise ValueError(
+                    f"Visual anchor cache mismatch for 'video_ckpts' length: "
+                    f"cache={len(act_ckpts)} != expected={len(exp_ckpts)}"
+                )
+            for a_c, e_c in zip(act_ckpts, exp_ckpts):
+                for ck in ("camera_id", "size", "sha256", "split_protocol"):
+                    if a_c.get(ck) != e_c.get(ck):
+                        raise ValueError(
+                            f"Visual anchor cache mismatch for video_ckpt field '{ck}' "
+                            f"(camera {e_c.get('camera_id')}): cache={a_c.get(ck)!r} != expected={e_c.get(ck)!r}"
+                        )
+        elif actual_meta[key] != expected_metadata[key]:
+            raise ValueError(
+                f"Visual anchor cache mismatch for '{key}': "
+                f"cache={actual_meta[key]!r} != expected={expected_metadata[key]!r}"
+            )
+
+    if anchors.shape != expected_shape:
+        raise ValueError(
+            f"Cached vis_preds shape {anchors.shape} != expected {expected_shape} at {cache_path}."
+        )
+    if not np.isfinite(anchors).all():
+        raise ValueError(f"Non-finite values found in cached vis_preds at {cache_path}.")
+    return anchors
 
 
 def compute_zone_split(
@@ -284,7 +578,7 @@ def compute_zone_split(
 
 
 class CausalCalibDataset(Dataset):
-    """Strictly causal intra-block sliding-window dataset with frozen visible-camera anchors."""
+    """Strictly causal intra-block sliding-window dataset with paired length-L ``t`` and ``t-1`` windows."""
 
     def __init__(
         self,
@@ -314,7 +608,14 @@ class CausalCalibDataset(Dataset):
 
         self.window_len = int(window_len)
         self.pad_mode = str(pad_mode)
-        self.indices, self.window_timestamps, self.window_valid_mask = build_causal_windows(
+        (
+            self.indices,
+            self.window_timestamps,
+            self.window_valid_mask,
+            self.prev_window_timestamps,
+            self.prev_window_valid_mask,
+            self.has_prev_t,
+        ) = build_causal_window_pairs(
             indices=indices,
             window_len=self.window_len,
             pad_mode=self.pad_mode,
@@ -325,24 +626,38 @@ class CausalCalibDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         win_ts = self.window_timestamps[idx]
+        prev_ts = self.prev_window_timestamps[idx]
         ts = int(self.indices[idx])
-        wifi_win = torch.from_numpy(np.ascontiguousarray(self.wifi_all[win_ts])).to(torch.float32)
-        vis_win = torch.from_numpy(np.ascontiguousarray(self.vis_preds_all[win_ts])).to(
-            torch.float32
-        )
-        valid_mask = torch.from_numpy(
-            np.ascontiguousarray(self.window_valid_mask[idx])
-        ).to(torch.float32)
-        win_ts_t = torch.from_numpy(np.ascontiguousarray(win_ts)).to(torch.int64)
-        ts_t = torch.tensor(ts, dtype=torch.int64)
-        target = torch.from_numpy(np.ascontiguousarray(self.labels_all[ts])).to(torch.float32)
+        prev_first_ts = int(prev_ts[0])
+
         return {
-            "wifi_window": wifi_win,
-            "vis_preds_window": vis_win,
-            "window_valid_mask": valid_mask,
-            "window_timestamps": win_ts_t,
-            "timestamp": ts_t,
-            "target": target,
+            "wifi_window": torch.from_numpy(np.ascontiguousarray(self.wifi_all[win_ts])).to(
+                torch.float32
+            ),
+            "vis_preds_window": torch.from_numpy(
+                np.ascontiguousarray(self.vis_preds_all[win_ts])
+            ).to(torch.float32),
+            "window_valid_mask": torch.from_numpy(
+                np.ascontiguousarray(self.window_valid_mask[idx])
+            ).to(torch.float32),
+            "window_timestamps": torch.from_numpy(np.ascontiguousarray(win_ts)).to(torch.int64),
+            "prev_wifi_frame": torch.from_numpy(
+                np.ascontiguousarray(self.wifi_all[prev_first_ts])
+            ).to(torch.float32),
+            "prev_vis_preds_frame": torch.from_numpy(
+                np.ascontiguousarray(self.vis_preds_all[prev_first_ts])
+            ).to(torch.float32),
+            "prev_window_valid_mask": torch.from_numpy(
+                np.ascontiguousarray(self.prev_window_valid_mask[idx])
+            ).to(torch.float32),
+            "prev_window_timestamps": torch.from_numpy(np.ascontiguousarray(prev_ts)).to(
+                torch.int64
+            ),
+            "has_prev_t": torch.tensor(bool(self.has_prev_t[idx]), dtype=torch.bool),
+            "timestamp": torch.tensor(ts, dtype=torch.int64),
+            "target": torch.from_numpy(np.ascontiguousarray(self.labels_all[ts])).to(
+                torch.float32
+            ),
         }
 
 
@@ -364,7 +679,7 @@ class CausalCalibDataModule(LightningDataModule):
         video_use_attention: bool = True,
         video_expected_split_protocol: Optional[str] = "contiguous_guard",
         vis_preds_cache_path: Optional[str] = None,
-        vis_extract_batch_size: int = 256,
+        vis_extract_batch_size: int = 64,
         vis_extract_device: str = "auto",
         split_protocol: str = "contiguous_guard",
         legacy_val_is_none: bool = False,
@@ -385,7 +700,6 @@ class CausalCalibDataModule(LightningDataModule):
         if int(window_len) < 1:
             raise ValueError(f"window_len must be >= 1, got {window_len}")
 
-        # Convert any OmegaConf containers to pure native Python types before save_hyperparameters
         data_dir = str(data_dir)
         index_file = str(index_file)
         wifi_file = str(wifi_file)
@@ -449,32 +763,53 @@ class CausalCalibDataModule(LightningDataModule):
         if not os.path.isdir(self.hparams.data_dir):
             raise FileNotFoundError(f"Data directory not found: {self.hparams.data_dir}")
 
+    def _build_cache_metadata(
+        self,
+        index_path: str,
+        img_data_dir: str,
+        video_prefix: str,
+        resolved_ckpt_meta: List[Dict[str, Any]],
+        expected_t: int,
+    ) -> Dict[str, Any]:
+        video_sources: List[Dict[str, Any]] = []
+        for cam_id in self.visible_cameras:
+            tr_p = os.path.join(img_data_dir, f"{video_prefix}_video{int(cam_id)}_80x160_train.pt")
+            te_p = os.path.join(img_data_dir, f"{video_prefix}_video{int(cam_id)}_80x160_test.pt")
+            if not os.path.exists(tr_p) or not os.path.exists(te_p):
+                raise FileNotFoundError(f"Missing video source file(s) for camera {cam_id}: {tr_p}, {te_p}")
+            video_sources.append(
+                {
+                    "camera_id": int(cam_id),
+                    "train": _file_fingerprint(tr_p),
+                    "test": _file_fingerprint(te_p),
+                }
+            )
+        return {
+            "cache_version": CACHE_VERSION,
+            "visible_cameras": [int(c) for c in self.visible_cameras],
+            "split_protocol": str(self.hparams.split_protocol),
+            "video_expected_split_protocol": self.hparams.video_expected_split_protocol,
+            "video_type_no": int(self.hparams.video_type_no),
+            "video_prefix": str(video_prefix),
+            "video_use_attention": bool(self.hparams.video_use_attention),
+            "index_file": str(self.hparams.index_file),
+            "index_sha256": _file_sha256(index_path),
+            "num_timesteps": int(expected_t),
+            "precision_convention": PRECISION_CONVENTION,
+            "video_ckpts": resolved_ckpt_meta,
+            "video_sources": video_sources,
+        }
+
     def _load_or_extract_vis_preds(
         self,
+        index_path: str,
         img_data_dir: str,
         video_prefix: str,
         trainidx: np.ndarray,
         testidx: np.ndarray,
         expected_t: int,
     ) -> np.ndarray:
-        cache_path = self.hparams.vis_preds_cache_path
-        expected_k = len(self.visible_cameras)
-        if cache_path and os.path.exists(cache_path):
-            cached = np.asarray(np.load(cache_path), dtype=np.float32)
-            if cached.shape != (expected_t, expected_k):
-                raise ValueError(
-                    f"Cached vis_preds shape {cached.shape} != expected {(expected_t, expected_k)} "
-                    f"at {cache_path}."
-                )
-            if not np.isfinite(cached).all():
-                raise ValueError(f"Non-finite values found in cached vis_preds at {cache_path}.")
-            return cached
-
-        if not self.hparams.video_ckpts:
-            raise ValueError(
-                "Either video_ckpts or an existing vis_preds_cache_path must be provided."
-            )
-
+        # ALWAYS enforce Protocol B guard and validate checkpoint provenance BEFORE any cache hit
         expected_proto = self.hparams.video_expected_split_protocol
         if self.hparams.split_protocol == "contiguous_guard":
             if expected_proto != "contiguous_guard":
@@ -482,6 +817,34 @@ class CausalCalibDataModule(LightningDataModule):
                     "Protocol B leakage guard: video_expected_split_protocol must be "
                     f"'contiguous_guard', got {expected_proto!r}."
                 )
+
+        if not self.hparams.video_ckpts:
+            raise ValueError(
+                "video_ckpts must be provided to validate checkpoint protocol and provenance "
+                "(cache hits cannot bypass checkpoint validation)."
+            )
+
+        resolved_ckpt_meta = resolve_and_validate_video_ckpts(
+            video_ckpts=self.hparams.video_ckpts,
+            visible_cameras=self.visible_cameras,
+            expected_split_protocol=expected_proto,
+        )
+        expected_meta = self._build_cache_metadata(
+            index_path=index_path,
+            img_data_dir=img_data_dir,
+            video_prefix=video_prefix,
+            resolved_ckpt_meta=resolved_ckpt_meta,
+            expected_t=expected_t,
+        )
+
+        cache_path = self.hparams.vis_preds_cache_path
+        expected_shape = (expected_t, len(self.visible_cameras))
+        if cache_path and os.path.exists(cache_path):
+            return load_and_verify_vis_anchor_cache(
+                cache_path=cache_path,
+                expected_metadata=expected_meta,
+                expected_shape=expected_shape,
+            )
 
         full_videos = [
             reconstruct_full_video(img_data_dir, video_prefix, int(cam_id), trainidx, testidx)
@@ -502,8 +865,7 @@ class CausalCalibDataModule(LightningDataModule):
             device=dev,
         )
         if cache_path:
-            os.makedirs(os.path.dirname(os.path.abspath(cache_path)), exist_ok=True)
-            np.save(cache_path, vis_preds)
+            save_vis_anchor_cache(cache_path=cache_path, anchors=vis_preds, metadata=expected_meta)
         return vis_preds
 
     def _build_datasets(self) -> None:
@@ -574,6 +936,7 @@ class CausalCalibDataModule(LightningDataModule):
             )
 
         self.vis_preds_all = self._load_or_extract_vis_preds(
+            index_path=index_path,
             img_data_dir=img_data_dir,
             video_prefix=video_prefix,
             trainidx=trainidx,

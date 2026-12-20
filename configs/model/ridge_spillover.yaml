@@ -42,8 +42,10 @@ net:
   video_list: ${data.video_list}
   output_size: 5
   feat_channels: 16
-  res_hidden_dim: 32
-  blackbox_hidden_dim: 32
+  # Matched parameter budget (3 visible cams, 6 masks, CNN):
+  # pure_physics=7,024 | ratecount_static=7,023 | bounded_residual(h=8)=7,330 | blackbox_mlp(h=12)=7,308
+  res_hidden_dim: 8
+  blackbox_hidden_dim: 12
 
 compile: false
 loss_vis_weight: 1.0
