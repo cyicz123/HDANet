@@ -268,36 +268,84 @@ def _load_split_npz(
         _scatter_preds(out, populated, preds, idx, str(path))
 
 
+def validate_video_list_seen_contract(
+    video_list: Sequence[int],
+    n_seen_cameras: int = 3,
+) -> Tuple[List[int], List[int], List[int]]:
+    """Validate that visible cameras strictly equal Protocol B's 3V seen set ``{3, 5, 4}``.
+
+    Returns ``(normalized_video_list, seen_cameras, seen_zone_indices)``.
+    """
+    cams = [int(c) for c in video_list]
+    expected_seen = set(c + 1 for c in SEEN_ZONE_INDICES)  # {3, 4, 5}
+    if int(n_seen_cameras) != len(expected_seen):
+        raise ValueError(
+            f"Expected n_seen_cameras == {len(expected_seen)} for Protocol B 3V setup, "
+            f"got {n_seen_cameras}."
+        )
+    if len(cams) < len(expected_seen):
+        raise ValueError(
+            f"video_list must contain at least {len(expected_seen)} cameras, got {cams}."
+        )
+    seen_cams = cams[: len(expected_seen)]
+    if len(set(seen_cams)) != len(expected_seen) or set(seen_cams) != expected_seen:
+        raise ValueError(
+            f"Invalid visible cameras {seen_cams} in video_list={cams}: Protocol B 3V "
+            f"requires visible cameras strictly equal to {sorted(expected_seen)} "
+            "(unseen cameras 1 and 2 are forbidden)."
+        )
+    if len(cams) not in (3, 5):
+        raise ValueError(
+            f"video_list must have length 3 or 5, got length {len(cams)} ({cams})."
+        )
+    if len(cams) == 5 and set(cams[3:]) != {1, 2}:
+        raise ValueError(
+            f"Invalid unseen cameras {cams[3:]} in video_list={cams}; expected {{1, 2}}."
+        )
+    seen_zone_indices = [c - 1 for c in seen_cams]
+    return cams, seen_cams, seen_zone_indices
+
+
 def load_predictions_array(
     path: Union[str, Path],
     tr_idx: np.ndarray,
     va_idx: np.ndarray,
     te_idx: np.ndarray,
     required_cols: Sequence[int] = (0, 1, 2, 3, 4),
+    required_splits: Sequence[str] = ("train", "val", "test"),
 ) -> np.ndarray:
     """Load per-second 5-zone predictions into a ``(2280, 5)`` float64 array.
 
     Supported formats:
-      1. Directory containing ``train.npz``, ``val.npz``, ``test.npz``.
-      2. Single ``.npz`` containing ``train_preds``, ``val_preds``, ``test_preds``
-         (with optional ``train_indices``, ``val_indices``, ``test_indices``).
+      1. Directory containing ``{split}.npz`` for every split in ``required_splits``
+         (e.g. ``train/val/test.npz`` for B0, or ``val.npz`` + ``test.npz`` only for
+         explicit ``--video-preds-npz`` matching ``scripts/eval_offline.py`` outputs).
+      2. Single ``.npz`` containing ``{split}_preds`` for every split in ``required_splits``
+         (with optional ``{split}_indices``).
       3. Single ``.npz`` containing ``preds`` and optional ``indices``
-         (full ``(2280, 5)`` or indexed subset covering ``train/val/test``).
+         (full ``(2280, 5)`` or indexed subset covering ``required_splits``).
     """
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Predictions path not found: {p}")
 
+    split_idx_map = {"train": tr_idx, "val": va_idx, "test": te_idx}
+    req_splits = tuple(str(s) for s in required_splits)
+    if not req_splits:
+        raise ValueError("required_splits must be non-empty.")
+    for s in req_splits:
+        if s not in split_idx_map:
+            raise ValueError(
+                f"Invalid split {s!r} in required_splits; expected subset of ('train', 'val', 'test')."
+            )
+
     out = np.full((TOTAL_TIMESTEPS, 5), np.nan, dtype=np.float64)
     populated = np.zeros(TOTAL_TIMESTEPS, dtype=bool)
 
     if p.is_dir():
-        split_files = {
-            "train": (p / "train.npz", tr_idx),
-            "val": (p / "val.npz", va_idx),
-            "test": (p / "test.npz", te_idx),
-        }
-        for name, (sp, default_idx) in split_files.items():
+        for name in req_splits:
+            sp = p / f"{name}.npz"
+            default_idx = split_idx_map[name]
             if not sp.exists():
                 raise FileNotFoundError(
                     f"Missing '{name}.npz' inside predictions directory {p}."
@@ -306,12 +354,10 @@ def load_predictions_array(
     else:
         with np.load(str(p), allow_pickle=False) as npz:
             keys = set(npz.keys())
-            if {"train_preds", "val_preds", "test_preds"}.issubset(keys):
-                for name, default_idx in (
-                    ("train", tr_idx),
-                    ("val", va_idx),
-                    ("test", te_idx),
-                ):
+            req_pred_keys = {f"{s}_preds" for s in req_splits}
+            if req_pred_keys.issubset(keys):
+                for name in req_splits:
+                    default_idx = split_idx_map[name]
                     preds = np.asarray(npz[f"{name}_preds"], dtype=np.float64)
                     idx_key = f"{name}_indices"
                     if idx_key in keys:
@@ -340,17 +386,18 @@ def load_predictions_array(
                     f"Unsupported prediction NPZ schema in {p}; found keys {sorted(keys)}."
                 )
 
-    all_required_idx = np.concatenate([tr_idx, va_idx, te_idx])
+    all_required_idx = np.concatenate([split_idx_map[s] for s in req_splits])
     missing = all_required_idx[~populated[all_required_idx]]
     if len(missing) > 0:
         raise ValueError(
-            f"Predictions in {p} are missing {len(missing)} Protocol B timesteps "
-            f"(first few: {missing[:10].tolist()})."
+            f"Predictions in {p} are missing {len(missing)} required Protocol B "
+            f"timesteps for splits {list(req_splits)} (first few: {missing[:10].tolist()})."
         )
     cols = list(required_cols)
     if not np.all(np.isfinite(out[all_required_idx][:, cols])):
         raise ValueError(
-            f"Non-finite values found in required columns {cols} of predictions {p}."
+            f"Non-finite values found in required columns {cols} of predictions {p} "
+            f"for splits {list(req_splits)}."
         )
     return out
 
@@ -397,12 +444,24 @@ def _resolve_index_mat_for_video_dir(
     )
 
 
-def _find_video_prefix_in_dir(video_dir: Path, cam_id: int) -> Tuple[str, str]:
-    """Return ``(mode, prefix)`` for ``cam_id`` inside ``video_dir``.
+_ALLOWED_FG_PREFIXES: Tuple[str, ...] = ("fgm", "fg")
+_REJECTED_RGB_PREFIXES: Tuple[str, ...] = ("orig", "roi", "crop")
 
-    ``mode`` is one of ``'full_pt'``, ``'full_npy'``, ``'split_pt'``.
+
+def _is_foreground_mask_dir(video_dir: Path) -> bool:
+    name_l = video_dir.name.lower()
+    return any(tok in name_l for tok in ("foregroundmask", "foreground_mask", "fgmask", "fg_mask"))
+
+
+def _find_video_prefix_in_dir(video_dir: Path, cam_id: int) -> Tuple[str, str]:
+    """Return ``(mode, target)`` for genuine foreground mask files of ``cam_id``.
+
+    Only ``fgm`` / ``fg`` foreground mask prefixes (or non-RGB ``video{cam_id}`` files
+    inside an explicitly named foreground-mask directory such as ``5-foregroundmask``)
+    are accepted. Raw RGB video prefixes (``orig``, ``roi``, ``crop``) are rejected
+    with a ``ValueError`` so nonzero RGB pixels are never mistaken for foreground masks.
     """
-    for prefix in ("fgm", "fg", "crop", "roi", "orig"):
+    for prefix in _ALLOWED_FG_PREFIXES:
         split_tr = video_dir / f"{prefix}_video{cam_id}_80x160_train.pt"
         split_te = video_dir / f"{prefix}_video{cam_id}_80x160_test.pt"
         if split_tr.exists() and split_te.exists():
@@ -416,8 +475,34 @@ def _find_video_prefix_in_dir(video_dir: Path, cam_id: int) -> Tuple[str, str]:
             ]
             if matches:
                 return mode, str(matches[0])
+
+    if _is_foreground_mask_dir(video_dir):
+        for ext, mode in ((".pt", "full_pt"), (".npy", "full_npy")):
+            matches = sorted(video_dir.glob(f"video{cam_id}*{ext}"))
+            matches = [
+                m
+                for m in matches
+                if not m.name.endswith("_train.pt")
+                and not m.name.endswith("_test.pt")
+                and not any(m.name.startswith(f"{bad}_") for bad in _REJECTED_RGB_PREFIXES)
+            ]
+            if matches:
+                return mode, str(matches[0])
+
+    raw_rgb_found: List[str] = []
+    for bad_prefix in _REJECTED_RGB_PREFIXES:
+        raw_rgb_found.extend(m.name for m in sorted(video_dir.glob(f"{bad_prefix}_video{cam_id}*")))
+    if raw_rgb_found:
+        raise ValueError(
+            f"Refusing to compute foreground pixel fractions from raw RGB video files "
+            f"for camera {cam_id} in {video_dir}: found {raw_rgb_found}. "
+            f"Provide genuine foreground mask files ({_ALLOWED_FG_PREFIXES}) or precomputed "
+            "(2280, 3) .npy/.npz foreground fractions."
+        )
+
     raise FileNotFoundError(
-        f"Could not find foreground mask/crop video files for camera {cam_id} in {video_dir}."
+        f"Could not find foreground mask files ({_ALLOWED_FG_PREFIXES}) for camera "
+        f"{cam_id} in {video_dir}."
     )
 
 
@@ -433,16 +518,20 @@ def load_video_features(
       - ``.npy`` array of shape ``(2280, 3)``.
       - ``.npz`` archive with key ``features``, ``video_features``, ``fg_frac``,
         ``fg_fractions``, or a single array of shape ``(2280, 3)``.
-      - Directory containing full or ``_train.pt``/``_test.pt`` video mask/crop files.
+      - Directory containing genuine foreground mask files (``fgm`` / ``fg`` prefixes,
+        never raw RGB ``orig`` / ``roi`` / ``crop`` frames) for visible cameras ``{3, 5, 4}``.
     """
     import torch
+
+    _, seen_cams, _ = validate_video_list_seen_contract(
+        video_list, n_seen_cameras=n_seen_cameras
+    )
 
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Video features path not found: {p}")
 
     if p.is_dir():
-        seen_cams = [int(c) for c in list(video_list)[:n_seen_cameras]]
         cols: List[np.ndarray] = []
         cached_indices: Optional[Tuple[np.ndarray, np.ndarray]] = None
         for cam_id in seen_cams:
@@ -762,7 +851,7 @@ def fit_linear_sigmoid_share(
     weights: np.ndarray,
     reg: float,
     loss_type: str = "weighted_l1",
-    maxiter: int = 500,
+    maxiter: int = 3000,
 ) -> Tuple[np.ndarray, float, bool, float]:
     """Fit single-layer Linear + Sigmoid share model deterministically via L-BFGS-B.
 
@@ -845,7 +934,7 @@ def fit_linear_sigmoid_share(
         theta0,
         method="L-BFGS-B",
         jac=True,
-        options={"maxiter": max(100, int(maxiter // 2)), "ftol": 1e-11, "gtol": 1e-7},
+        options={"maxiter": max(300, int(maxiter // 3)), "ftol": 1e-11, "gtol": 1e-7},
     )
     res_stage2 = minimize(
         _make_obj_smooth_l1(1e-6),
@@ -1082,6 +1171,9 @@ def run_m22_experiment(
             f"Invalid weight_mode {weight_mode!r}; expected one of {VALID_WEIGHT_MODES}."
         )
     reg_tuple = parse_reg_grid(reg_grid)
+    norm_video_list, seen_cams, seen_zone_indices = validate_video_list_seen_contract(
+        video_list, n_seen_cameras=3
+    )
 
     tr_idx, va_idx, te_idx = get_protocol_b_splits()
     min_gap = min(
@@ -1369,8 +1461,8 @@ def run_m22_experiment(
         "loss_type": loss_type,
         "weight_mode": weight_mode,
         "reg_grid": [float(r) for r in reg_tuple],
-        "video_list": [int(v) for v in video_list],
-        "seen_zone_indices": list(SEEN_ZONE_INDICES),
+        "video_list": norm_video_list,
+        "seen_zone_indices": seen_zone_indices,
         "unseen_zone_indices": list(UNSEEN_ZONE_INDICES),
         "primary_control": "video_plus_norm_wifi_share",
         "video_preds_source": resolved_video_preds_source,
@@ -1431,7 +1523,7 @@ def run_m22_experiment(
         "gt_total_raw": gt[te_idx].sum(axis=1),
         "indices": te_idx.astype(np.int64),
         "h_mass": h_mass[te_idx],
-        "seen_cameras": np.asarray(list(video_list)[:3], dtype=np.int64),
+        "seen_cameras": np.asarray(seen_cams, dtype=np.int64),
         "unseen_indices": np.asarray(list(UNSEEN_ZONE_INDICES), dtype=np.int64),
         "primary_control": np.asarray("video_plus_norm_wifi_share"),
         "val_indices": va_idx.astype(np.int64),

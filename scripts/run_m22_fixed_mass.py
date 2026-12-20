@@ -160,7 +160,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     video_preds_source = "b0_preds_fallback"
     if args.video_preds_npz:
         video_preds = load_predictions_array(
-            args.video_preds_npz, tr_idx, va_idx, te_idx, required_cols=(2, 3, 4)
+            args.video_preds_npz,
+            tr_idx,
+            va_idx,
+            te_idx,
+            required_cols=(2, 3, 4),
+            required_splits=("val", "test"),
         )
         video_preds_source = str(args.video_preds_npz)
 

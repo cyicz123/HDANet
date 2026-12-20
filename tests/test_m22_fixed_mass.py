@@ -324,6 +324,11 @@ def test_signal_recovery_and_spatial_permutation_degradation() -> None:
         )
         assert perm_info["max_conservation_err"] < 1e-5
 
+    for ctrl in LEARNED_CONTROLS:
+        assert results["model_summaries"][ctrl]["converged"] is True, (
+            f"Expected {ctrl} to converge cleanly under default maxiter"
+        )
+
 
 # ---------------------------------------------------------------------------
 # 4. End-to-end CLI test, loaders (HDF5/scipy/dir/split), and reproducibility
@@ -460,3 +465,170 @@ def test_loaders_formats_and_cli_end_to_end_reproducible(tmp_path: Path) -> None
         assert np.array_equal(z1["preds"], z2["preds"])
         assert "pert_ext_asle2_wifi_only_spatial_share" in z1
         assert "pert_spatial_perm_0_wifi_only_spatial_share" in z1
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression tests for Codex R1 P1 findings
+# ---------------------------------------------------------------------------
+def test_video_foreground_loader_rejects_raw_rgb_and_unseen_cameras(tmp_path: Path) -> None:
+    data = _make_synthetic_dataset(seed=21, inject_zero_mass=False)
+
+    # Raw RGB prefixes (orig / roi / crop) must be rejected with ValueError
+    for bad_prefix in ("orig", "roi", "crop"):
+        rgb_dir = tmp_path / f"rgb_{bad_prefix}"
+        rgb_dir.mkdir()
+        for cam_id in (3, 5, 4):
+            frames = torch.full((TOTAL_TIMESTEPS, 3, 4, 4), 128.0, dtype=torch.float32)
+            torch.save(frames, rgb_dir / f"{bad_prefix}_video{cam_id}_full.pt")
+        with pytest.raises(ValueError, match="raw RGB"):
+            load_video_features(rgb_dir)
+
+    # Valid fgm directory for [3, 5, 4] loads exact per-camera foreground fractions
+    fgm_dir = tmp_path / "fgm_valid"
+    fgm_dir.mkdir()
+    expected_fracs = {3: 1.0 / 16.0, 5: 2.0 / 16.0, 4: 3.0 / 16.0}
+    for cam_id, k_on in ((3, 1), (5, 2), (4, 3)):
+        masks = torch.zeros((TOTAL_TIMESTEPS, 1, 4, 4), dtype=torch.float32)
+        masks[:, 0, 0, :k_on] = 1.0
+        torch.save(masks, fgm_dir / f"fgm_video{cam_id}_full.pt")
+    loaded_fgm = load_video_features(fgm_dir, video_list=(3, 5, 4, 2, 1))
+    assert loaded_fgm.shape == (TOTAL_TIMESTEPS, 3)
+    for col_i, cam_id in enumerate((3, 5, 4)):
+        assert np.allclose(loaded_fgm[:, col_i], expected_fracs[cam_id])
+
+    # Explicitly named foreground mask directory (e.g. 5-foregroundmask) without fg_ prefix
+    fg_named_dir = tmp_path / "5-foregroundmask"
+    fg_named_dir.mkdir()
+    for cam_id, k_on in ((3, 4), (5, 1), (4, 2)):
+        masks = torch.zeros((TOTAL_TIMESTEPS, 4, 4), dtype=torch.uint8)
+        masks[:, 0, :k_on] = 255
+        torch.save(masks, fg_named_dir / f"video{cam_id}_mask.pt")
+    loaded_named = load_video_features(fg_named_dir, video_list=(3, 5, 4, 2, 1))
+    assert np.allclose(loaded_named[:, 0], 4.0 / 16.0)
+    assert np.allclose(loaded_named[:, 1], 1.0 / 16.0)
+    assert np.allclose(loaded_named[:, 2], 2.0 / 16.0)
+
+    # Unseen cameras or duplicates in video_list must be rejected in loader and experiment
+    for bad_list in ((1, 2, 3, 4, 5), (3, 5, 1, 2, 4), (3, 5, 2, 4, 1), (3, 3, 4, 2, 1)):
+        with pytest.raises(ValueError, match="visible cameras"):
+            load_video_features(fgm_dir, video_list=bad_list)
+        with pytest.raises(ValueError, match="visible cameras"):
+            run_m22_experiment(
+                b0_preds=data["b0_preds"],
+                gt_counts=data["gt_counts"],
+                video_features=data["video_features"],
+                wifi_norm_features=data["wifi_norm"],
+                video_list=bad_list,
+                run_spatial_perm=False,
+            )
+
+    # Reordered valid seen set [3, 4, 5, 2, 1] keeps seen_zone_indices & seen_cameras consistent
+    reordered_feats = load_video_features(fgm_dir, video_list=(3, 4, 5, 2, 1))
+    assert np.allclose(reordered_feats[:, 0], expected_fracs[3])
+    assert np.allclose(reordered_feats[:, 1], expected_fracs[4])
+    assert np.allclose(reordered_feats[:, 2], expected_fracs[5])
+    res_reord, npz_reord, _ = run_m22_experiment(
+        b0_preds=data["b0_preds"],
+        gt_counts=data["gt_counts"],
+        video_features=reordered_feats,
+        wifi_norm_features=data["wifi_norm"],
+        video_list=(3, 4, 5, 2, 1),
+        run_spatial_perm=False,
+    )
+    assert res_reord["seen_zone_indices"] == [2, 3, 4]
+    assert np.array_equal(npz_reord["seen_cameras"], np.array([3, 4, 5], dtype=np.int64))
+
+
+def test_explicit_video_preds_val_test_only_api_and_cli(tmp_path: Path) -> None:
+    data = _make_synthetic_dataset(seed=33, inject_zero_mass=True)
+    tr_idx, va_idx, te_idx = get_protocol_b_splits()
+
+    # Build explicit video_preds with NaN in unseen zones S1/S2 to verify only S3/S4/S5 are used
+    vp_seen_only = data["video_preds"].copy()
+    vp_seen_only[:, :2] = np.nan
+
+    # Format A: directory with ONLY val.npz and test.npz (NO train.npz, matching eval_offline.py)
+    vp_dir = tmp_path / "video_preds_vt_dir"
+    vp_dir.mkdir()
+    np.savez(str(vp_dir / "val.npz"), preds=vp_seen_only[va_idx], indices=va_idx)
+    np.savez(str(vp_dir / "test.npz"), preds=vp_seen_only[te_idx], indices=te_idx)
+
+    # Format B: single .npz with ONLY val_preds and test_preds (NO train_preds)
+    vp_npz = tmp_path / "video_preds_vt.npz"
+    np.savez(
+        str(vp_npz),
+        val_preds=vp_seen_only[va_idx],
+        val_indices=va_idx,
+        test_preds=vp_seen_only[te_idx],
+        test_indices=te_idx,
+    )
+
+    for src in (vp_dir, vp_npz):
+        loaded_vp = load_predictions_array(
+            src,
+            tr_idx,
+            va_idx,
+            te_idx,
+            required_cols=(2, 3, 4),
+            required_splits=("val", "test"),
+        )
+        assert np.allclose(loaded_vp[va_idx, 2:5], data["video_preds"][va_idx, 2:5])
+        assert np.allclose(loaded_vp[te_idx, 2:5], data["video_preds"][te_idx, 2:5])
+        res, npz_out, _ = run_m22_experiment(
+            b0_preds=data["b0_preds"],
+            gt_counts=data["gt_counts"],
+            video_features=data["video_features"],
+            wifi_norm_features=data["wifi_norm"],
+            video_preds=loaded_vp,
+            video_preds_source=str(src),
+            run_spatial_perm=False,
+        )
+        for split in ("val", "test"):
+            u_vals = [res["controls"][c][split]["U"] for c in CONTROL_NAMES]
+            tot_vals = [res["controls"][c][split]["total_mae"] for c in CONTROL_NAMES]
+            for c in CONTROL_NAMES:
+                assert res["controls"][c][split]["max_conservation_err"] < 1e-5
+            assert max(u_vals) - min(u_vals) < 1e-5
+            assert max(tot_vals) - min(tot_vals) < 1e-5
+        # Verify test S3/S4/S5 come from explicit video_preds rather than B0
+        assert np.allclose(npz_out["preds"][:, 2:5], data["video_preds"][te_idx, 2:5])
+        assert not np.allclose(npz_out["preds"][:, 2:5], data["b0_preds"][te_idx, 2:5])
+
+    # End-to-end CLI with val/test-only directory for --video-preds-npz
+    b0_full_npz = tmp_path / "b0_full.npz"
+    np.savez(str(b0_full_npz), preds=data["b0_preds"])
+    vid_feat_npy = tmp_path / "vid_feat.npy"
+    np.save(str(vid_feat_npy), data["video_features"])
+    wifi_npy = tmp_path / "wifi_norm.npy"
+    np.save(str(wifi_npy), data["wifi_norm"])
+    gt_path = tmp_path / "gt_counts.mat"
+    _write_gt_mat(gt_path, data["gt_counts"], use_h5=False)
+    out_dir = tmp_path / "cli_vt"
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(CLI_SCRIPT),
+            "--b0-preds-npz",
+            str(b0_full_npz),
+            "--video-preds-npz",
+            str(vp_dir),
+            "--video-features-path",
+            str(vid_feat_npy),
+            "--wifi-map-path",
+            str(wifi_npy),
+            "--gt-path",
+            str(gt_path),
+            "--no-run-spatial-perm",
+            "--output-dir",
+            str(out_dir),
+        ],
+        cwd=str(REPO_ROOT),
+        check=True,
+    )
+    cli_res = json.loads((out_dir / "m22_results.json").read_text(encoding="utf-8"))
+    assert cli_res["video_preds_source"] == str(vp_dir)
+    assert cli_res["conservation"]["test_max_conservation_err"] < 1e-5
+    assert cli_res["conservation"]["test_total_mae_variance"] < 1e-5
+    with np.load(str(out_dir / "m22_preds.npz"), allow_pickle=False) as z:
+        assert np.allclose(z["preds"][:, 2:5], data["video_preds"][te_idx, 2:5])
