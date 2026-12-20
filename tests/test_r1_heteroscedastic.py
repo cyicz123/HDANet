@@ -5,6 +5,9 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import math
+import sys
+from functools import partial
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -12,6 +15,8 @@ import lightning as L
 import numpy as np
 import pytest
 import torch
+from omegaconf import OmegaConf
+from lightning.pytorch.callbacks import ModelCheckpoint
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -20,19 +25,28 @@ from scripts.eval_r1_degradation_grid import (
     compute_spearman_rho,
     make_fusion_runner,
     make_unimodal_and_simple_avg_runners,
+    resolve_single_cam_v3_slot,
     run_degradation_grid_evaluation,
+    validate_checkpoint_eval_contract,
 )
 from src.data import sensor_corruptions as sc
+from src.data.fusion_datamodule import (
+    PROTOCOL_B_GUARD_BLOCKS,
+    blocks_to_indices,
+    get_protocol_b_splits,
+)
 from src.data.sensor_corruptions import (
     CUTOUT_SWEEP_FRACS,
     LOWLIGHT_SWEEP_GAMMAS,
     MOTION_BLUR_SWEEP_KERNELS,
     apply_cutout_fixed,
+    apply_test_visual_regime,
     apply_train_corruption,
     apply_unseen_blackout,
     apply_unseen_lowlight,
     apply_unseen_motion_blur,
     from_rgb01,
+    resolve_freeze_source_indices,
     to_rgb01,
 )
 from src.models.components.detection_lenet import DetectionLeNet
@@ -598,3 +612,359 @@ def test_hydra_configs_compose_and_instantiate(tmp_path: Path) -> None:
         lit = hydra.utils.instantiate(cfg.model)
         assert isinstance(lit, expected_cls)
         assert dm.hparams.wifi_file == "des_maps_wifi_fz15_sigma2_bs1.mat"
+
+
+# ---------------------------------------------------------------------------
+# 8. Codex R1 regression tests (P0-1, P0-2, P1-1, P1-2, P1-3, P2-1, P2-2)
+# ---------------------------------------------------------------------------
+def test_p0_1_weights_only_checkpoint_fit_test_resume(tmp_path: Path) -> None:
+    """Real OmegaConf ListConfig in milestones & datamodule hparams must round-trip under weights_only=True."""
+    wifi_ckpt, video_ckpts = _write_fake_proto_b_ckpts(tmp_path / "ckpts")
+    wifi_cfg, video_cfg, fusion_cfg = _make_cfgs(wifi_ckpt, video_ckpts, scheme=3)
+
+    wifi_all = _make_synthetic_wifi(batch=4, seed=21)
+    video_all = _make_textured_rgb(batch=4, num_cams=3)
+    labels_all = torch.randint(0, 8, (4, 5)).float()
+
+    class _OmegaConfDM(L.LightningDataModule):
+        def __init__(self, video_list, video_save_names, split_protocol="contiguous_guard"):
+            super().__init__()
+            self.save_hyperparameters(logger=False)
+
+        def train_dataloader(self):
+            return DataLoader(_PairDataset(wifi_all[:2], video_all[:2], labels_all[:2]), batch_size=2)
+
+        def val_dataloader(self):
+            return DataLoader(_PairDataset(wifi_all[2:], video_all[2:], labels_all[2:]), batch_size=2)
+
+        def test_dataloader(self):
+            return DataLoader(_PairDataset(wifi_all[2:], video_all[2:], labels_all[2:]), batch_size=2)
+
+    cfg = OmegaConf.create(
+        {
+            "milestones": [1],
+            "video_list": [3, 5, 4, 2, 1],
+            "video_save_names": ["orig", "roi", "crop", "fg", "fgm"],
+        }
+    )
+    dm = _OmegaConfDM(video_list=cfg.video_list, video_save_names=cfg.video_save_names)
+
+    seq_partial = partial(
+        torch.optim.lr_scheduler.SequentialLR,
+        schedulers=[
+            partial(torch.optim.lr_scheduler.LinearLR, start_factor=0.5, end_factor=1.0, total_iters=1),
+            partial(torch.optim.lr_scheduler.CosineAnnealingLR, T_max=2, eta_min=1e-6),
+        ],
+        milestones=cfg.milestones,
+    )
+
+    hb = HeteroBayesFusionNet(wifi_cfg, video_cfg, fusion_cfg)
+    lit = HeteroBayesLitModule(
+        hb,
+        optimizer=partial(torch.optim.AdamW, lr=1e-3),
+        scheduler=seq_partial,
+        corrupt_prob=0.4,
+        wifi_corrupt_prob=0.25,
+    )
+
+    ckpt_dir = tmp_path / "ckpt_out"
+    ckpt_cb = ModelCheckpoint(
+        dirpath=str(ckpt_dir),
+        filename="best-{epoch:03d}",
+        monitor="val/mixed_sum_mae",
+        mode="min",
+        save_top_k=1,
+        save_last=True,
+    )
+    trainer = L.Trainer(
+        max_epochs=1,
+        accelerator="cpu",
+        devices=1,
+        logger=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        num_sanity_val_steps=0,
+        callbacks=[ckpt_cb],
+    )
+    trainer.fit(lit, datamodule=dm)
+    best_ckpt_path = ckpt_cb.best_model_path
+    last_ckpt_path = ckpt_cb.last_model_path
+    assert best_ckpt_path and Path(best_ckpt_path).exists()
+    assert last_ckpt_path and Path(last_ckpt_path).exists()
+
+    # Explicitly assert PyTorch safe weights_only=True loading passes with zero extra allowlists
+    best_raw = torch.load(best_ckpt_path, map_location="cpu", weights_only=True)
+    last_raw = torch.load(last_ckpt_path, map_location="cpu", weights_only=True)
+    assert isinstance(best_raw["lr_schedulers"][0]["_milestones"], list)
+    assert isinstance(best_raw["datamodule_hyper_parameters"]["video_list"], list)
+    assert isinstance(last_raw["datamodule_hyper_parameters"]["video_save_names"], list)
+
+    # Default Lightning test(ckpt_path="best") must succeed
+    test_res = trainer.test(lit, datamodule=dm, ckpt_path="best")
+    assert len(test_res) == 1 and "test/sum_zone_mae" in test_res[0]
+
+    # Resume fit from last.ckpt to epoch 2 must succeed
+    trainer2 = L.Trainer(
+        max_epochs=2,
+        accelerator="cpu",
+        devices=1,
+        logger=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        num_sanity_val_steps=0,
+        enable_checkpointing=False,
+    )
+    trainer2.fit(lit, datamodule=dm, ckpt_path=last_ckpt_path)
+    assert "val/mixed_sum_mae" in trainer2.callback_metrics
+
+
+def test_p0_2_freeze_lag30_non_contiguous_protocol_b_boundaries() -> None:
+    """freeze_lag30 must never jump across the Protocol B 866s gap (1139 -> 1976)."""
+    tr_idx, va_idx, te_idx = get_protocol_b_splits()
+    guard_idx = blocks_to_indices(PROTOCOL_B_GUARD_BLOCKS)
+    allowed = sorted(set(te_idx.tolist()) | set(guard_idx.tolist()))
+    forbidden = set(tr_idx.tolist()) | set(va_idx.tolist())
+
+    total_t = 2280
+    # Encode timestamp t/2280 into pixel value for all 3 cameras (slot 0,1,2)
+    t_vals = torch.arange(total_t, dtype=torch.float32) / float(total_t)
+    full_video = t_vals.view(total_t, 1, 1, 1).expand(total_t, 9, 4, 4).clone()
+    te_video = full_video[te_idx].clone()
+
+    # Case A: Full video + guard allowed => exact physical t-30 for all 532/532 test frames
+    src_a, use_full_a, rule_a = resolve_freeze_source_indices(
+        len(te_idx), lag=30, frame_indices=te_idx.tolist(), full_video_len=total_t, allowed_history_indices=allowed
+    )
+    assert use_full_a is True
+    assert rule_a == "exact_physical_t_minus_30_guard_allowed"
+    assert all(int(s) not in forbidden for s in src_a.tolist())
+
+    frozen_a = apply_unseen_blackout(
+        te_video,
+        mode="freeze_lag30",
+        lag=30,
+        camera_slots=[0],
+        frame_indices=te_idx.tolist(),
+        full_video=full_video,
+        allowed_history_indices=allowed,
+    )
+    te_list = te_idx.tolist()
+    for target_t in (912, 1976, 2005, 2006):
+        row = te_list.index(target_t)
+        assert torch.allclose(frozen_a[row, :3], torch.full((3, 4, 4), (target_t - 30) / float(total_t)), atol=1e-6)
+        # Unselected cameras stay strictly at timestamp t
+        assert torch.allclose(frozen_a[row, 3:], torch.full((6, 4, 4), target_t / float(total_t)), atol=1e-6)
+
+    # Case B: Sliced video without full_video => contiguous segment clamp (never cross gap to 1110..1139)
+    src_b, use_full_b, rule_b = resolve_freeze_source_indices(
+        len(te_idx), lag=30, frame_indices=te_idx.tolist(), full_video_len=None
+    )
+    assert use_full_b is False
+    assert rule_b == "contiguous_segment_clamp"
+
+    frozen_b = apply_unseen_blackout(
+        te_video,
+        mode="freeze_lag30",
+        lag=30,
+        camera_slots=[0],
+        frame_indices=te_idx.tolist(),
+    )
+    expected_map = {912: 912, 1976: 1976, 2005: 1976, 2006: 1976}
+    for target_t, exp_src_t in expected_map.items():
+        row = te_list.index(target_t)
+        assert torch.allclose(frozen_b[row, :3], torch.full((3, 4, 4), exp_src_t / float(total_t)), atol=1e-6)
+        assert torch.allclose(frozen_b[row, 3:], torch.full((6, 4, 4), target_t / float(total_t)), atol=1e-6)
+
+
+def test_p1_1_train_corruption_rng_determinism(tmp_path: Path) -> None:
+    """Default apply_train_corruption must not call torch.seed() and must be reproducible."""
+    wifi = _make_synthetic_wifi(batch=4, seed=5)
+    video = _make_textured_rgb(batch=4, num_cams=3)
+
+    torch.manual_seed(42)
+    init_before = torch.initial_seed()
+    w1, v1 = apply_train_corruption(wifi, video, corrupt_prob=1.0, wifi_corrupt_prob=1.0)
+    assert torch.initial_seed() == init_before
+
+    torch.manual_seed(42)
+    w2, v2 = apply_train_corruption(wifi, video, corrupt_prob=1.0, wifi_corrupt_prob=1.0)
+    assert torch.initial_seed() == init_before
+    assert float((w1 - w2).abs().max().item()) == 0.0
+    assert float((v1 - v2).abs().max().item()) == 0.0
+
+    # Zero probabilities must not touch global RNG state
+    torch.manual_seed(123)
+    state_before = torch.get_rng_state()
+    w0, v0 = apply_train_corruption(wifi, video, corrupt_prob=0.0, wifi_corrupt_prob=0.0)
+    assert torch.equal(state_before, torch.get_rng_state())
+    assert torch.equal(w0, wifi) and torch.equal(v0, video)
+
+    # Identical seeds produce identical 1-step parameter updates
+    wifi_ckpt, video_ckpts = _write_fake_proto_b_ckpts(tmp_path / "ckpts")
+    wifi_cfg, video_cfg, fusion_cfg = _make_cfgs(wifi_ckpt, video_ckpts)
+    targets = torch.rand(4, 5) * 5.0
+    states = []
+    for _ in range(2):
+        torch.manual_seed(42)
+        net = HeteroBayesFusionNet(wifi_cfg, video_cfg, fusion_cfg)
+        lit = HeteroBayesLitModule(net, optimizer=lambda p: torch.optim.AdamW(p, lr=1e-3))
+        opt = torch.optim.AdamW([p for p in lit.parameters() if p.requires_grad], lr=1e-3)
+        loss = lit.training_step(((wifi, video), targets), 0)
+        loss.backward()
+        opt.step()
+        states.append({k: v.detach().clone() for k, v in net.named_parameters() if v.requires_grad})
+    for k in states[0]:
+        assert torch.equal(states[0][k], states[1][k]), f"Non-reproducible param update: {k}"
+
+
+def test_p1_2_fused_beta_nll_analytical_bound_and_gradient() -> None:
+    """Confident dual-modality fused log_var (-3.8 - ln 2) must not be clamped to -4.0."""
+    s_v = torch.tensor([-3.8], requires_grad=True)
+    s_w = torch.tensor([-3.8], requires_grad=True)
+    mu = torch.tensor([1.0])
+    y = torch.tensor([2.0])
+    log_var_fused = -torch.logaddexp(-s_v, -s_w)
+
+    loss = beta_nll_loss(
+        mu,
+        log_var_fused,
+        y,
+        beta=0.5,
+        log_var_min=-4.0 - math.log(2.0),
+        log_var_max=6.0,
+    )
+    loss.backward()
+
+    # Theoretical values: s_f = -3.8 - ln(2) = -4.493147, loss = 4.490041, dL/ds_v = dL/ds_w = -2.337380
+    s_f_val = -3.8 - math.log(2.0)
+    expected_loss = math.exp(0.5 * s_f_val) * 0.5 * (math.exp(-s_f_val) * 1.0 + s_f_val)
+    expected_grad = 0.5 * math.exp(0.5 * s_f_val) * 0.5 * (-math.exp(-s_f_val) * 1.0 + 1.0)
+    assert math.isclose(float(loss.item()), expected_loss, rel_tol=1e-5, abs_tol=1e-5)
+    assert s_v.grad is not None and math.isclose(float(s_v.grad.item()), expected_grad, rel_tol=1e-4, abs_tol=1e-4)
+    assert s_w.grad is not None and math.isclose(float(s_w.grad.item()), expected_grad, rel_tol=1e-4, abs_tol=1e-4)
+
+
+def test_p1_3_and_p2_eval_contracts_strict_r1_and_shared_v3_seed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate camera/split contracts, dynamic V3 slot, --strict-r1 fail-fast, and shared V3 seed."""
+    wifi_ckpt, video_ckpts = _write_fake_proto_b_ckpts(tmp_path / "ckpts")
+    wifi_cfg, video_cfg, fusion_cfg = _make_cfgs(wifi_ckpt, video_ckpts, scheme=3)
+    hb = HeteroBayesFusionNet(wifi_cfg, video_cfg, fusion_cfg)
+
+    # Matching default 3V contract passes
+    validate_checkpoint_eval_contract(
+        model_name="HeteroBayes",
+        model=hb,
+        eval_video_list=[3, 5, 4, 2, 1],
+        eval_fusion_video_scheme=3,
+        eval_split_protocol="contiguous_guard",
+        ckpt_dm_hparams={"split_protocol": "contiguous_guard", "fusion_video_scheme": 3, "video_list": [3, 5, 4, 2, 1]},
+    )
+
+    # Wrong camera order rejected
+    with pytest.raises(ValueError, match="active cameras"):
+        validate_checkpoint_eval_contract(
+            model_name="HeteroBayes",
+            model=hb,
+            eval_video_list=[3, 4, 5, 2, 1],
+            eval_fusion_video_scheme=3,
+            eval_split_protocol="contiguous_guard",
+        )
+
+    # Wrong fusion_video_scheme rejected
+    with pytest.raises(ValueError, match="fusion_video_scheme"):
+        validate_checkpoint_eval_contract(
+            model_name="HeteroBayes",
+            model=hb,
+            eval_video_list=[3, 5, 4, 2, 1],
+            eval_fusion_video_scheme=1,
+            eval_split_protocol="contiguous_guard",
+        )
+
+    # Wrong split_protocol rejected (via embedded guard, ckpt dm hparams, and cfg_split_protocol)
+    with pytest.raises(ValueError, match="Split protocol mismatch"):
+        validate_checkpoint_eval_contract(
+            model_name="HeteroBayes",
+            model=hb,
+            eval_video_list=[3, 5, 4, 2, 1],
+            eval_fusion_video_scheme=3,
+            eval_split_protocol="legacy_swap",
+            ckpt_dm_hparams={"split_protocol": "contiguous_guard"},
+        )
+    class _NoProtoStub(nn.Module):
+        fusion_video_scheme = 3
+        video_list = [3, 5, 4, 2, 1]
+    with pytest.raises(ValueError, match="Split protocol mismatch"):
+        validate_checkpoint_eval_contract(
+            model_name="Stub",
+            model=_NoProtoStub(),
+            eval_video_list=[3, 5, 4, 2, 1],
+            eval_fusion_video_scheme=3,
+            eval_split_protocol="legacy_swap",
+            ckpt_dm_hparams=None,
+            cfg_split_protocol="contiguous_guard",
+        )
+
+    # Dynamic V3 slot lookup
+    assert resolve_single_cam_v3_slot([5, 4, 3, 2, 1], 3) == 2
+    with pytest.raises(ValueError, match="V3"):
+        resolve_single_cam_v3_slot([5, 4, 2, 1, 3], 3)
+
+    # P2-1: --strict-r1 fails fast when --r1-wifi-dir is omitted or missing files
+    from scripts import eval_r1_degradation_grid as eval_grid_mod
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_r1_degradation_grid.py",
+            "--data-dir",
+            str(tmp_path),
+            "--strict-r1",
+            "--output-json",
+            str(tmp_path / "out.json"),
+        ],
+    )
+    with pytest.raises(ValueError, match="--strict-r1 requires --r1-wifi-dir"):
+        eval_grid_mod.main()
+
+    empty_r1 = tmp_path / "empty_r1"
+    empty_r1.mkdir()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_r1_degradation_grid.py",
+            "--data-dir",
+            str(tmp_path),
+            "--r1-wifi-dir",
+            str(empty_r1),
+            "--strict-r1",
+            "--output-json",
+            str(tmp_path / "out2.json"),
+        ],
+    )
+    with pytest.raises(FileNotFoundError, match="missing required WiFi file"):
+        eval_grid_mod.main()
+
+    # P2-2: Shared V3 per-camera seed produces bit-exact identical V3 pixels across scopes
+    video = torch.full((4, 9, 16, 16), 0.5)
+    single_deg = apply_test_visual_regime(
+        video,
+        "unseen_lowlight_g4",
+        camera_slots=[0],
+        camera_ids=[3],
+        seed=12345,
+    )
+    all_deg = apply_test_visual_regime(
+        video,
+        "unseen_lowlight_g4",
+        camera_slots=[0, 1, 2],
+        camera_ids=[3, 5, 4],
+        seed=12345,
+    )
+    assert float((single_deg[:, :3] - all_deg[:, :3]).abs().max().item()) == 0.0
+    # Unselected V5/V4 in single_cam_v3 stay untouched while degraded in all_cams
+    assert torch.equal(single_deg[:, 3:], video[:, 3:])
+    assert not torch.equal(all_deg[:, 3:], video[:, 3:])

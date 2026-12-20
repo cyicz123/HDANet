@@ -12,6 +12,7 @@ corruptions and quality cues can always execute in physical ``[0, 1]`` RGB space
 
 from __future__ import annotations
 
+import hashlib
 import math
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
@@ -50,7 +51,11 @@ def _make_generator(
     generator: Optional[torch.Generator] = None,
     seed: Optional[int] = None,
 ) -> torch.Generator:
-    """Return a deterministic torch.Generator on the target device."""
+    """Return a deterministic torch.Generator on the target device.
+
+    When both ``generator`` and ``seed`` are ``None``, derives a local seed from the
+    currently seeded global PyTorch RNG without ever calling ``torch.seed()``.
+    """
     if generator is not None:
         return generator
     gen_device = device if device.type in ("cpu", "cuda") else torch.device("cpu")
@@ -58,7 +63,8 @@ def _make_generator(
     if seed is not None:
         gen.manual_seed(int(seed))
     else:
-        gen.manual_seed(int(torch.seed()))
+        derived_seed = int(torch.randint(0, 2**31 - 1, (1,), device="cpu").item())
+        gen.manual_seed(derived_seed)
     return gen
 
 
@@ -304,6 +310,22 @@ def apply_train_corruption(
     assert "wifi_synth_degrade" in SEEN_TRAIN_CORRUPTION_NAMES
 
     batch_size = int(wifi.shape[0])
+    # Short-circuit without advancing any RNG when both corruption probabilities are zero.
+    if corrupt_prob <= 0.0 and wifi_corrupt_prob <= 0.0:
+        wifi_out = wifi.clone()
+        video_out = video.clone()
+        if return_metadata:
+            return (
+                wifi_out,
+                video_out,
+                {
+                    "visual_ops": [None] * batch_size,
+                    "visual_cams": [[] for _ in range(batch_size)],
+                    "wifi_corrupted": [False] * batch_size,
+                },
+            )
+        return wifi_out, video_out
+
     gen = _make_generator(video.device, generator=generator, seed=seed)
 
     wifi_out = wifi.clone()
@@ -454,6 +476,12 @@ def apply_cutout_fixed(
     return from_rgb01(rgb, norm_mode=norm_mode, clamp_input=True)
 
 
+def _derive_camera_seed(base_seed: int, op_name: str, cam_id: int) -> int:
+    """Stable SHA256-derived per-camera seed so V3 gets identical noise across scopes."""
+    digest = hashlib.sha256(f"{int(base_seed)}::{op_name}::cam_{int(cam_id)}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], byteorder="little", signed=False)
+
+
 def apply_unseen_lowlight(
     video: torch.Tensor,
     *,
@@ -461,6 +489,7 @@ def apply_unseen_lowlight(
     noise_std: Optional[float] = None,
     shot_scale: Optional[float] = None,
     camera_slots: Optional[Sequence[int]] = None,
+    camera_ids: Optional[Sequence[int]] = None,
     norm_mode: str = DEFAULT_VIDEO_NORM_MODE,
     generator: Optional[torch.Generator] = None,
     seed: Optional[int] = 12345,
@@ -472,19 +501,31 @@ def apply_unseen_lowlight(
     _, total_ch, _, _ = rgb.shape
     num_cams = total_ch // 3
     slots = _resolve_camera_slots(num_cams, camera_slots)
-    gen = _make_generator(rgb.device, generator=generator, seed=seed)
+    if camera_ids is not None and len(camera_ids) != len(slots):
+        raise ValueError(
+            f"camera_ids length ({len(camera_ids)}) must match camera_slots length ({len(slots)})"
+        )
+    shared_gen = None if (camera_ids is not None and generator is None and seed is not None) else _make_generator(
+        rgb.device, generator=generator, seed=seed
+    )
 
     severity = max(0.0, float(gamma) - 1.0)
     eff_read_std = float(noise_std) if noise_std is not None else 0.005 * severity
     eff_shot_scale = float(shot_scale) if shot_scale is not None else 0.0005 * severity
 
-    for slot in slots:
+    for idx_in_list, slot in enumerate(slots):
         c0, c1 = slot * 3, slot * 3 + 3
         dark = torch.clamp(rgb[:, c0:c1], 0.0, 1.0).pow(float(gamma))
         if eff_read_std > 0.0 or eff_shot_scale > 0.0:
+            if shared_gen is not None:
+                cam_gen = shared_gen
+            else:
+                assert camera_ids is not None and seed is not None
+                cam_seed = _derive_camera_seed(int(seed), f"lowlight_g{float(gamma)}", int(camera_ids[idx_in_list]))
+                cam_gen = _make_generator(rgb.device, seed=cam_seed)
             # Heteroscedastic Poisson-Gaussian dark noise approximation (pure PyTorch)
             var = torch.clamp(dark * eff_shot_scale + eff_read_std ** 2, min=0.0)
-            noise = _randn_on(dark.shape, gen, dark.device, dark.dtype) * torch.sqrt(var)
+            noise = _randn_on(dark.shape, cam_gen, dark.device, dark.dtype) * torch.sqrt(var)
             dark = dark + noise
         rgb[:, c0:c1] = torch.clamp(dark, 0.0, 1.0)
 
@@ -556,6 +597,66 @@ def apply_unseen_motion_blur(
     return from_rgb01(rgb, norm_mode=norm_mode, clamp_input=True)
 
 
+def resolve_freeze_source_indices(
+    num_samples: int,
+    *,
+    lag: int = 30,
+    frame_indices: Optional[Sequence[int]] = None,
+    full_video_len: Optional[int] = None,
+    allowed_history_indices: Optional[Sequence[int]] = None,
+) -> Tuple[torch.Tensor, bool, str]:
+    """Resolve safe ``t - lag`` source indices for frozen-frame blackout.
+
+    Returns ``(source_indices, use_full_video, boundary_rule)``:
+        - If ``full_video_len`` and ``frame_indices`` are supplied AND every ``t - lag``
+          is in ``[0, full_video_len)`` and strictly within ``allowed_history_indices``
+          (when given), returns physical ``t - lag`` indices into ``full_video`` with
+          ``boundary_rule = "exact_physical_t_minus_30_guard_allowed"``.
+        - Otherwise segments ``frame_indices`` (or implicit ``0..num_samples-1``) into
+          maximal contiguous runs (``t[i] == t[i-1] + 1``) and clamps ``t - lag`` to the
+          start of each frame's own contiguous segment so indices NEVER cross a gap,
+          with ``boundary_rule = "contiguous_segment_clamp"``.
+    """
+    eff_lag = max(0, int(lag))
+    if frame_indices is None:
+        src = torch.clamp(torch.arange(num_samples, dtype=torch.long) - eff_lag, min=0)
+        return src, False, "contiguous_segment_clamp"
+
+    idx_list = [int(t) for t in frame_indices]
+    if len(idx_list) != num_samples:
+        raise ValueError(
+            f"frame_indices length ({len(idx_list)}) does not match video length ({num_samples})."
+        )
+
+    if full_video_len is not None and num_samples > 0:
+        allowed_set = (
+            {int(x) for x in allowed_history_indices}
+            if allowed_history_indices is not None
+            else None
+        )
+        physical_src = [t - eff_lag for t in idx_list]
+        all_valid = all(
+            0 <= st < int(full_video_len) and (allowed_set is None or st in allowed_set)
+            for st in physical_src
+        )
+        if all_valid:
+            return (
+                torch.tensor(physical_src, dtype=torch.long),
+                True,
+                "exact_physical_t_minus_30_guard_allowed",
+            )
+
+    # Contiguous segment clamp: never cross temporal gaps.
+    row_src: List[int] = [0] * num_samples
+    if num_samples > 0:
+        seg_start = 0
+        for i in range(num_samples):
+            if i > 0 and idx_list[i] != idx_list[i - 1] + 1:
+                seg_start = i
+            row_src[i] = max(seg_start, i - eff_lag)
+    return torch.tensor(row_src, dtype=torch.long), False, "contiguous_segment_clamp"
+
+
 def apply_unseen_blackout(
     video: torch.Tensor,
     *,
@@ -563,6 +664,9 @@ def apply_unseen_blackout(
     lag: int = 30,
     camera_slots: Optional[Sequence[int]] = None,
     norm_mode: str = DEFAULT_VIDEO_NORM_MODE,
+    frame_indices: Optional[Sequence[int]] = None,
+    full_video: Optional[torch.Tensor] = None,
+    allowed_history_indices: Optional[Sequence[int]] = None,
 ) -> torch.Tensor:
     """TEST-ONLY UNSEEN: full camera signal loss (``black`` all-zero or ``freeze_lag30``)."""
     rgb = to_rgb01(video, norm_mode=norm_mode, clamp=True)
@@ -575,13 +679,19 @@ def apply_unseen_blackout(
             c0, c1 = slot * 3, slot * 3 + 3
             rgb[:, c0:c1] = 0.0
     elif mode in ("freeze_lag30", "freeze"):
-        eff_lag = max(0, int(lag))
-        src_idx = torch.clamp(
-            torch.arange(batch_size, device=rgb.device) - eff_lag,
-            min=0,
-            max=max(batch_size - 1, 0),
+        src_idx, use_full, _ = resolve_freeze_source_indices(
+            batch_size,
+            lag=lag,
+            frame_indices=frame_indices,
+            full_video_len=int(full_video.shape[0]) if full_video is not None else None,
+            allowed_history_indices=allowed_history_indices,
         )
-        frozen_src = rgb.index_select(0, src_idx)
+        src_idx = src_idx.to(device=rgb.device)
+        if use_full and full_video is not None:
+            src_rgb_full = to_rgb01(full_video, norm_mode=norm_mode, clamp=True)
+            frozen_src = src_rgb_full.index_select(0, src_idx)
+        else:
+            frozen_src = rgb.index_select(0, src_idx)
         for slot in slots:
             c0, c1 = slot * 3, slot * 3 + 3
             rgb[:, c0:c1] = frozen_src[:, c0:c1]
@@ -596,8 +706,12 @@ def apply_test_visual_regime(
     regime: str,
     *,
     camera_slots: Optional[Sequence[int]] = None,
+    camera_ids: Optional[Sequence[int]] = None,
     norm_mode: str = DEFAULT_VIDEO_NORM_MODE,
     seed: int = 12345,
+    frame_indices: Optional[Sequence[int]] = None,
+    full_video: Optional[torch.Tensor] = None,
+    allowed_history_indices: Optional[Sequence[int]] = None,
 ) -> torch.Tensor:
     """TEST-ONLY dispatcher for canonical visual degradation regimes."""
     if regime == "clean":
@@ -617,6 +731,7 @@ def apply_test_visual_regime(
             video,
             gamma=4.0,
             camera_slots=camera_slots,
+            camera_ids=camera_ids,
             norm_mode=norm_mode,
             seed=seed,
         )
@@ -642,6 +757,9 @@ def apply_test_visual_regime(
             lag=30,
             camera_slots=camera_slots,
             norm_mode=norm_mode,
+            frame_indices=frame_indices,
+            full_video=full_video,
+            allowed_history_indices=allowed_history_indices,
         )
     if regime.startswith("seen_cutout_"):
         pct = float(regime.split("_")[-1]) / 100.0
@@ -660,6 +778,7 @@ def apply_test_visual_regime(
             video,
             gamma=gamma,
             camera_slots=camera_slots,
+            camera_ids=camera_ids,
             norm_mode=norm_mode,
             seed=seed,
         )
@@ -695,5 +814,6 @@ __all__ = [
     "apply_val_seen_corruption",
     "build_motion_blur_kernel",
     "from_rgb01",
+    "resolve_freeze_source_indices",
     "to_rgb01",
 ]

@@ -41,6 +41,8 @@ except Exception:
 
 from scripts.eval_offline import compute_crowd_metrics
 from src.data.fusion_datamodule import (
+    PROTOCOL_B_GUARD_BLOCKS,
+    blocks_to_indices,
     get_protocol_b_splits,
     load_labels_array,
     load_split_indices,
@@ -57,6 +59,7 @@ from src.data.sensor_corruptions import (
     apply_unseen_blackout,
     apply_unseen_lowlight,
     apply_unseen_motion_blur,
+    resolve_freeze_source_indices,
 )
 from src.models.components.detection_lenet import DetectionLeNet
 from src.models.components.pretrained_utils import load_video_backbones, load_wifi_backbone
@@ -107,6 +110,95 @@ def _deterministic_seed(base_seed: int, *parts: str) -> int:
     """Stable SHA256-derived seed (never uses Python's salted hash)."""
     digest = hashlib.sha256("::".join([str(base_seed), *parts]).encode("utf-8")).digest()
     return int.from_bytes(digest[:4], byteorder="little", signed=False)
+
+
+def resolve_single_cam_v3_slot(
+    video_list: Sequence[int],
+    fusion_video_scheme: int,
+    target_cam: int = 3,
+) -> int:
+    """Locate 0-based slot of ``target_cam`` (default V3) within active ordered cameras."""
+    active_cams = [int(c) for c in list(video_list)[: int(fusion_video_scheme)]]
+    if int(target_cam) not in active_cams:
+        raise ValueError(
+            f"Target camera V{int(target_cam)} not found in active ordered cameras {active_cams} "
+            f"(fusion_video_scheme={int(fusion_video_scheme)}, video_list={list(video_list)})."
+        )
+    return active_cams.index(int(target_cam))
+
+
+def validate_checkpoint_eval_contract(
+    *,
+    model_name: str,
+    model: nn.Module,
+    eval_video_list: Sequence[int],
+    eval_fusion_video_scheme: int,
+    eval_split_protocol: str,
+    ckpt_dm_hparams: Optional[Dict[str, Any]] = None,
+    cfg_split_protocol: Optional[str] = None,
+) -> None:
+    """Fail fast if checkpoint camera order, count, or split protocol mismatches evaluator args."""
+    net = getattr(model, "net", model)
+    eval_scheme = int(eval_fusion_video_scheme)
+    eval_active = [int(c) for c in list(eval_video_list)[:eval_scheme]]
+
+    if hasattr(net, "fusion_video_scheme"):
+        model_scheme = int(net.fusion_video_scheme)
+        if model_scheme != eval_scheme:
+            raise ValueError(
+                f"Contract mismatch for {model_name}: checkpoint fusion_video_scheme "
+                f"({model_scheme}) != evaluator --fusion-video-scheme ({eval_scheme})."
+            )
+    if hasattr(net, "video_list"):
+        model_video_list = [int(c) for c in list(net.video_list)]
+        model_active = model_video_list[:eval_scheme]
+        if model_active != eval_active:
+            raise ValueError(
+                f"Contract mismatch for {model_name}: checkpoint active cameras "
+                f"{model_active} != evaluator ordered active cameras {eval_active}."
+            )
+
+    # Check pretrained expected_split_protocol guards embedded on net
+    for attr in ("_wifi_expected_split_protocol", "_video_expected_split_protocol"):
+        exp_proto = getattr(net, attr, None)
+        if exp_proto and str(exp_proto) != str(eval_split_protocol):
+            raise ValueError(
+                f"Split protocol mismatch for {model_name}: {attr}={exp_proto!r} "
+                f"!= evaluator --split-protocol {eval_split_protocol!r}."
+            )
+
+    # Check datamodule_hyper_parameters stored inside the checkpoint when present
+    if isinstance(ckpt_dm_hparams, dict) and ckpt_dm_hparams:
+        if "split_protocol" in ckpt_dm_hparams and ckpt_dm_hparams["split_protocol"] is not None:
+            ckpt_proto = str(ckpt_dm_hparams["split_protocol"])
+            if ckpt_proto != str(eval_split_protocol):
+                raise ValueError(
+                    f"Split protocol mismatch for {model_name}: checkpoint "
+                    f"datamodule_hyper_parameters.split_protocol={ckpt_proto!r} "
+                    f"!= evaluator --split-protocol {eval_split_protocol!r}."
+                )
+        if "fusion_video_scheme" in ckpt_dm_hparams and ckpt_dm_hparams["fusion_video_scheme"] is not None:
+            ckpt_scheme = int(ckpt_dm_hparams["fusion_video_scheme"])
+            if ckpt_scheme != eval_scheme:
+                raise ValueError(
+                    f"Contract mismatch for {model_name}: checkpoint "
+                    f"datamodule_hyper_parameters.fusion_video_scheme={ckpt_scheme} "
+                    f"!= evaluator --fusion-video-scheme {eval_scheme}."
+                )
+            if "video_list" in ckpt_dm_hparams and ckpt_dm_hparams["video_list"] is not None:
+                ckpt_active = [int(c) for c in list(ckpt_dm_hparams["video_list"])[:ckpt_scheme]]
+                if ckpt_active != eval_active:
+                    raise ValueError(
+                        f"Contract mismatch for {model_name}: checkpoint "
+                        f"datamodule_hyper_parameters active cameras {ckpt_active} "
+                        f"!= evaluator ordered active cameras {eval_active}."
+                    )
+    elif cfg_split_protocol is not None and str(cfg_split_protocol) != str(eval_split_protocol):
+        raise ValueError(
+            f"Split protocol mismatch for {model_name}: composed Hydra cfg.data.split_protocol="
+            f"{cfg_split_protocol!r} != evaluator --split-protocol {eval_split_protocol!r} "
+            "(checkpoint lacks datamodule_hyper_parameters)."
+        )
 
 
 def compute_auroc(scores: np.ndarray, labels: np.ndarray) -> Optional[float]:
@@ -349,6 +441,7 @@ def _evaluate_calibration_sweeps(
     runners: Sequence[ModelRunner],
     *,
     scope_slots: Sequence[int],
+    scope_camera_ids: Sequence[int],
     norm_mode: str,
     eval_seed: int,
     cam_slot_for_cal: int = 0,
@@ -366,6 +459,7 @@ def _evaluate_calibration_sweeps(
                     video_clean,
                     gamma=float(g),
                     camera_slots=scope_slots,
+                    camera_ids=scope_camera_ids,
                     norm_mode=norm_mode,
                     seed=_deterministic_seed(eval_seed, "cal_lowlight", str(g)),
                 ),
@@ -491,18 +585,31 @@ def run_degradation_grid_evaluation(
     norm_mode: str = DEFAULT_VIDEO_NORM_MODE,
     eval_seed: int = 12345,
     missing_wifi_regimes: Optional[Sequence[str]] = None,
+    frame_indices: Optional[Sequence[int]] = None,
+    full_video_clean: Optional[torch.Tensor] = None,
+    allowed_history_indices: Optional[Sequence[int]] = None,
     meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run the full deterministic 2D degradation grid evaluation and return JSON-ready dict."""
     if "wifi_clean_14ap" not in wifi_by_regime:
         raise ValueError("wifi_by_regime must include 'wifi_clean_14ap'.")
 
+    active_cams = [int(c) for c in list(video_list)[: int(fusion_video_scheme)]]
     if scopes is None:
         all_slots = list(range(fusion_video_scheme))
+        v3_slot = resolve_single_cam_v3_slot(video_list, fusion_video_scheme, target_cam=3)
         scopes = {
-            "single_cam_v3": [0] if fusion_video_scheme >= 1 else [],
+            "single_cam_v3": [v3_slot],
             "all_cams": all_slots,
         }
+
+    _, _, freeze_boundary_rule = resolve_freeze_source_indices(
+        int(video_clean.shape[0]),
+        lag=30,
+        frame_indices=frame_indices,
+        full_video_len=int(full_video_clean.shape[0]) if full_video_clean is not None else None,
+        allowed_history_indices=allowed_history_indices,
+    )
 
     targets_np = np.asarray(targets, dtype=np.float64)
     gt_total_np = np.asarray(gt_total_raw, dtype=np.float64)
@@ -514,6 +621,8 @@ def run_degradation_grid_evaluation(
             "norm_mode": str(norm_mode),
             "fusion_video_scheme": int(fusion_video_scheme),
             "video_list": [int(c) for c in video_list],
+            "active_cameras": active_cams,
+            "freeze_boundary_rule": str(freeze_boundary_rule),
             "num_samples": int(len(targets_np)),
             "models": [r.name for r in runners],
             "wifi_regimes_evaluated": list(wifi_by_regime.keys()),
@@ -568,20 +677,27 @@ def run_degradation_grid_evaluation(
 
     # 2) Visual regimes, 2D Asymmetric Grid, and Calibration per scope
     for scope_name, scope_slots in scopes.items():
-        # Pre-generate corrupted video tensors ONCE per (scope, visual_regime)
+        scope_camera_ids = [active_cams[int(s)] for s in scope_slots]
+        # Pre-generate corrupted video tensors ONCE per (scope, visual_regime).
+        # Seed depends on (eval_seed, v_reg) + per-camera ID (NOT scope_name),
+        # so V3 receives bit-exact identical degradation across single_cam_v3 and all_cams.
         vis_needed = list(dict.fromkeys(list(visual_regimes) + list(grid_visual_regimes)))
         corrupted_videos: Dict[str, torch.Tensor] = {}
         for v_reg in vis_needed:
             if v_reg == "clean":
                 corrupted_videos[v_reg] = video_clean
             else:
-                reg_seed = _deterministic_seed(eval_seed, scope_name, v_reg)
+                reg_seed = _deterministic_seed(eval_seed, v_reg)
                 corrupted_videos[v_reg] = apply_test_visual_regime(
                     video_clean,
                     v_reg,
                     camera_slots=scope_slots,
+                    camera_ids=scope_camera_ids,
                     norm_mode=norm_mode,
                     seed=reg_seed,
+                    frame_indices=frame_indices,
+                    full_video=full_video_clean,
+                    allowed_history_indices=allowed_history_indices,
                 )
 
         # Visual-only regimes (against wifi_clean_14ap)
@@ -613,13 +729,17 @@ def run_degradation_grid_evaluation(
                 scope_grid[cell_key] = cell_res
         report["grid_2d"][scope_name] = scope_grid
 
-        # Uncertainty calibration sweeps
-        cam_slot_cal = int(scope_slots[0]) if scope_slots else 0
+        # Uncertainty calibration sweeps (dynamically locate V3 when present in scope)
+        if 3 in scope_camera_ids:
+            cam_slot_cal = int(scope_slots[scope_camera_ids.index(3)])
+        else:
+            cam_slot_cal = int(scope_slots[0]) if scope_slots else 0
         report["calibration"][scope_name] = _evaluate_calibration_sweeps(
             video_clean=video_clean,
             wifi_clean=wifi_clean,
             runners=runners,
             scope_slots=scope_slots,
+            scope_camera_ids=scope_camera_ids,
             norm_mode=norm_mode,
             eval_seed=eval_seed,
             cam_slot_for_cal=cam_slot_cal,
@@ -633,7 +753,7 @@ def _load_lightning_ckpt_model(
     ckpt_path: str,
     overrides: Sequence[str],
     project_root: Path,
-) -> nn.Module:
+) -> Tuple[nn.Module, Optional[Dict[str, Any]], Optional[str]]:
     import hydra
     from hydra import compose, initialize_config_dir
     from hydra.core.global_hydra import GlobalHydra
@@ -647,12 +767,23 @@ def _load_lightning_ckpt_model(
     with open_dict(cfg):
         cfg.paths.root_dir = str(project_root)
 
+    cfg_split_protocol = (
+        str(cfg.data.split_protocol)
+        if cfg.get("data") is not None and cfg.data.get("split_protocol") is not None
+        else None
+    )
+
     model = hydra.utils.instantiate(cfg.model)
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     state_dict = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
+    ckpt_dm_hparams = (
+        dict(ckpt["datamodule_hyper_parameters"])
+        if isinstance(ckpt, dict) and isinstance(ckpt.get("datamodule_hyper_parameters"), dict)
+        else None
+    )
     model.load_state_dict(state_dict, strict=True)
     model.eval()
-    return model
+    return model, ckpt_dm_hparams, cfg_split_protocol
 
 
 def _load_model_spec(
@@ -661,14 +792,16 @@ def _load_model_spec(
     default_experiment: str,
     extra_overrides: Sequence[str],
     project_root: Path,
-) -> Tuple[str, nn.Module]:
-    """Parse ``ckpt_path`` or ``experiment:ckpt_path`` into ``(label, model)``."""
+) -> Tuple[str, nn.Module, Optional[Dict[str, Any]], Optional[str]]:
+    """Parse ``ckpt_path`` or ``experiment::ckpt_path`` into ``(label, model, dm_hparams, cfg_proto)``."""
     if "::" in spec:
         exp_name, ckpt_path = spec.split("::", 1)
     else:
         exp_name, ckpt_path = default_experiment, spec
-    model = _load_lightning_ckpt_model(exp_name, ckpt_path, extra_overrides, project_root)
-    return exp_name, model
+    model, ckpt_dm_hparams, cfg_split_protocol = _load_lightning_ckpt_model(
+        exp_name, ckpt_path, extra_overrides, project_root
+    )
+    return exp_name, model, ckpt_dm_hparams, cfg_split_protocol
 
 
 def main() -> None:
@@ -706,18 +839,35 @@ def main() -> None:
     parser.add_argument("--output-json", type=str, required=True)
     args = parser.parse_args()
 
+    # Fail fast when --strict-r1 is requested without directory or required R1 MAT files (P2-1)
+    if args.strict_r1:
+        if not args.r1_wifi_dir:
+            raise ValueError("--strict-r1 requires --r1-wifi-dir to be specified.")
+        for reg_name, fname in R1_WIFI_FILENAMES.items():
+            fpath = os.path.join(args.r1_wifi_dir, fname)
+            if not os.path.exists(fpath):
+                raise FileNotFoundError(
+                    f"--strict-r1 missing required WiFi file for {reg_name}: {fpath}"
+                )
+
     project_root = Path(__file__).resolve().parents[1]
     device = resolve_device(args.device)
 
     data_dir = args.data_dir
     trainidx, testidx = load_split_indices(os.path.join(data_dir, args.index_file))
+    allowed_history_indices: Optional[List[int]] = None
     if args.split_protocol == "legacy_swap":
         if args.split == "val":
             raise ValueError("legacy_swap has no separate val split.")
         split_idx = testidx
     else:
         _, va_idx, te_idx = get_protocol_b_splits()
+        guard_idx = blocks_to_indices(PROTOCOL_B_GUARD_BLOCKS)
         split_idx = va_idx if args.split == "val" else te_idx
+        # Strictly exclude train and the opposite eval split from freeze_lag30 history.
+        allowed_history_indices = sorted(
+            set(int(i) for i in split_idx.tolist()) | set(int(i) for i in guard_idx.tolist())
+        )
 
     labels_all = load_labels_array(os.path.join(data_dir, args.label_file))
     raw_gt = scio.loadmat(os.path.join(data_dir, args.label_file))["gt_counts"]
@@ -725,13 +875,19 @@ def main() -> None:
     gt_total_raw = raw_gt[split_idx, 5]
 
     img_data_dir = os.path.join(data_dir, args.img_dir)
-    cam_arrays = [
+    full_cam_arrays = [
         reconstruct_full_video(
             img_data_dir, args.video_prefix, int(args.video_list[i]), trainidx, testidx
-        )[split_idx]
+        )
         for i in range(args.fusion_video_scheme)
     ]
-    video_clean = torch.from_numpy(np.ascontiguousarray(np.concatenate(cam_arrays, axis=1))).float()
+    full_video_np = np.ascontiguousarray(np.concatenate(full_cam_arrays, axis=1))
+    video_clean = torch.from_numpy(np.ascontiguousarray(full_video_np[split_idx])).float()
+    full_video_clean = (
+        torch.from_numpy(full_video_np).float()
+        if args.split_protocol == "contiguous_guard"
+        else None
+    )
 
     # Load WiFi regimes (clean + optional real R1 reduced-AP maps)
     wifi_clean_all = load_wifi_array(os.path.join(data_dir, args.wifi_file))
@@ -772,11 +928,20 @@ def main() -> None:
     for label, spec, default_exp in ckpt_specs:
         if not spec:
             continue
-        _, mod = _load_model_spec(
+        _, mod, ckpt_dm_hparams, cfg_split_protocol = _load_model_spec(
             spec,
             default_experiment=default_exp,
             extra_overrides=args.override,
             project_root=project_root,
+        )
+        validate_checkpoint_eval_contract(
+            model_name=label,
+            model=mod,
+            eval_video_list=args.video_list,
+            eval_fusion_video_scheme=args.fusion_video_scheme,
+            eval_split_protocol=args.split_protocol,
+            ckpt_dm_hparams=ckpt_dm_hparams,
+            cfg_split_protocol=cfg_split_protocol,
         )
         net = getattr(mod, "net", mod)
         if loaded_lenet is None and hasattr(net, "lenet") and hasattr(net, "resnet_models"):
@@ -842,6 +1007,9 @@ def main() -> None:
         norm_mode=args.norm_mode,
         eval_seed=args.eval_seed,
         missing_wifi_regimes=missing_wifi,
+        frame_indices=split_idx.tolist(),
+        full_video_clean=full_video_clean,
+        allowed_history_indices=allowed_history_indices,
         meta={
             "split_protocol": args.split_protocol,
             "split": args.split,

@@ -6,11 +6,51 @@ Designed for full compatibility with both Lightning 2.5.4 and 2.6.0 (no 2.6-only
 from __future__ import annotations
 
 from functools import partial
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 from lightning import LightningModule
+
+try:
+    from omegaconf import DictConfig, ListConfig, OmegaConf
+except ImportError:  # pragma: no cover - optional fallback when omegaconf is absent
+    DictConfig = None  # type: ignore[assignment,misc]
+    ListConfig = None  # type: ignore[assignment,misc]
+    OmegaConf = None  # type: ignore[assignment]
+
+
+def _to_plain_python(obj: Any) -> Any:
+    """Recursively convert OmegaConf containers to plain Python types for weights_only=True loading."""
+    if OmegaConf is not None and (
+        (DictConfig is not None and isinstance(obj, DictConfig))
+        or (ListConfig is not None and isinstance(obj, ListConfig))
+    ):
+        return _to_plain_python(OmegaConf.to_container(obj, resolve=True))
+    if isinstance(obj, dict):
+        sanitized = {k: _to_plain_python(v) for k, v in obj.items()}
+        # Preserve Lightning's AttributeDict subclass when present without re-introducing OmegaConf nodes
+        if type(obj).__name__ == "AttributeDict":
+            return type(obj)(sanitized)
+        return sanitized
+    if isinstance(obj, list):
+        return [_to_plain_python(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_to_plain_python(v) for v in obj)
+    return obj
+
+
+def _sanitize_module_hparams(target: Any) -> None:
+    """Convert any OmegaConf containers inside ``_hparams`` / ``_hparams_initial`` to plain Python."""
+    if target is None:
+        return
+    for attr in ("_hparams", "_hparams_initial"):
+        val = getattr(target, attr, None)
+        if isinstance(val, dict):
+            cleaned = _to_plain_python(val)
+            val.clear()
+            val.update(cleaned)
 
 from src.data.sensor_corruptions import (
     DEFAULT_VIDEO_NORM_MODE,
@@ -184,7 +224,9 @@ class HeteroBayesLitModule(LightningModule):
             out["log_var_fused"],
             targets,
             beta=beta,
-            log_var_min=lv_min,
+            # Analytical lower bound of closed-form inverse-variance fusion:
+            # -logaddexp(-s_v, -s_w) >= log_var_min - ln(2)
+            log_var_min=lv_min - math.log(2.0),
             log_var_max=lv_max,
         )
 
@@ -225,11 +267,26 @@ class HeteroBayesLitModule(LightningModule):
                 max_batches=self.hparams.cue_stats_max_batches,
             )
 
+    def _sanitize_checkpoint_hparams(self) -> None:
+        _sanitize_module_hparams(self)
+        dm = getattr(self.trainer, "datamodule", None) if self._trainer is not None else None
+        if dm is not None:
+            _sanitize_module_hparams(dm)
+
     def on_fit_start(self) -> None:
+        self._sanitize_checkpoint_hparams()
         self._maybe_fit_cue_stats()
 
     def on_train_start(self) -> None:
+        self._sanitize_checkpoint_hparams()
         self._maybe_fit_cue_stats()
+
+    def on_save_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
+        """Strip OmegaConf ListConfig/DictConfig so checkpoints load under weights_only=True."""
+        self._sanitize_checkpoint_hparams()
+        for key in ("hyper_parameters", "datamodule_hyper_parameters", "lr_schedulers"):
+            if key in checkpoint:
+                checkpoint[key] = _to_plain_python(checkpoint[key])
 
     def training_step(self, batch: Tuple[Any, Any], batch_idx: int) -> torch.Tensor:
         (wifi, video), targets = batch
@@ -345,7 +402,8 @@ class HeteroBayesLitModule(LightningModule):
                 and scheduler_partial.func is torch.optim.lr_scheduler.SequentialLR
             ):
                 child_partials = scheduler_partial.keywords.get("schedulers", [])
-                milestones = scheduler_partial.keywords.get("milestones", [])
+                raw_milestones = _to_plain_python(scheduler_partial.keywords.get("milestones", []))
+                milestones = [int(m) for m in raw_milestones]
                 instantiated_children = [p(optimizer=optimizer) for p in child_partials]
                 scheduler = torch.optim.lr_scheduler.SequentialLR(
                     optimizer=optimizer,
