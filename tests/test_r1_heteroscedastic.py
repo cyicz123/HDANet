@@ -561,6 +561,7 @@ def test_no_cv2_or_sklearn_imports() -> None:
         ROOT / "src" / "models" / "components" / "heteroscedastic_fusion.py",
         ROOT / "src" / "models" / "hetero_bayes_module.py",
         ROOT / "scripts" / "eval_r1_degradation_grid.py",
+        ROOT / "scripts" / "eval_r1_gain_swap.py",
         ROOT / "tests" / "test_r1_heteroscedastic.py",
     ]
     forbidden = {"cv2", "sklearn", "scikit-learn"}
@@ -968,3 +969,650 @@ def test_p1_3_and_p2_eval_contracts_strict_r1_and_shared_v3_seed(
     # Unselected V5/V4 in single_cam_v3 stay untouched while degraded in all_cams
     assert torch.equal(single_deg[:, 3:], video[:, 3:])
     assert not torch.equal(all_deg[:, 3:], video[:, 3:])
+
+
+# ---------------------------------------------------------------------------
+# 9. Route 1 v2 Supplement regression tests
+# ---------------------------------------------------------------------------
+def test_v2_legacy_2fb90f58_bit_identical_backward_compat(tmp_path: Path) -> None:
+    """Default flags preserve exact 2fb90f58 state_dict keys, param count, and bit-identical forward."""
+    wifi_ckpt, video_ckpts = _write_fake_proto_b_ckpts(tmp_path / "ckpts")
+    wifi_cfg, video_cfg, fusion_cfg = _make_cfgs(wifi_ckpt, video_ckpts, scheme=3)
+
+    hb = HeteroBayesFusionNet(wifi_cfg, video_cfg, fusion_cfg)
+    dg = DetGateFusionNet(wifi_cfg, video_cfg, fusion_cfg)
+    hb.eval()
+    dg.eval()
+
+    # No energy-deficit buffers registered under legacy default
+    hb_keys = set(hb.state_dict().keys())
+    dg_keys = set(dg.state_dict().keys())
+    assert not any("wifi_ref_log_energy" in k for k in hb_keys)
+    assert not any("wifi_ref_log_energy" in k for k in dg_keys)
+    assert tuple(hb.wifi_cue_mean.shape) == (3,)
+    assert tuple(dg.wifi_cue_mean.shape) == (3,)
+
+    # Exact trainable param count parity
+    hb_params = sum(p.numel() for p in hb.parameters() if p.requires_grad)
+    dg_params = sum(p.numel() for p in dg.parameters() if p.requires_grad)
+    assert hb_params == dg_params == 137_488
+
+    # Simulate strict=True loading from legacy 2fb90f58 state_dict snapshot
+    hb_legacy_sd = {k: v.clone() for k, v in hb.state_dict().items()}
+    dg_legacy_sd = {k: v.clone() for k, v in dg.state_dict().items()}
+    hb_reload = HeteroBayesFusionNet(wifi_cfg, video_cfg, fusion_cfg).eval()
+    dg_reload = DetGateFusionNet(wifi_cfg, video_cfg, fusion_cfg).eval()
+    hb_reload.load_state_dict(hb_legacy_sd, strict=True)
+    dg_reload.load_state_dict(dg_legacy_sd, strict=True)
+
+    wifi = _make_synthetic_wifi(batch=5, seed=17)
+    video = _make_textured_rgb(batch=5, num_cams=3)
+
+    with torch.no_grad():
+        hb_out = hb_reload.forward_dict((wifi, video))
+        mu_v, raw_sv, mu_w, raw_sw = hb_reload._encode_heads((wifi, video))
+        sv = torch.clamp(raw_sv, -4.0, 6.0)
+        sw = torch.clamp(raw_sw, -4.0, 6.0)
+        tau_v = torch.exp(-sv)
+        mu_w_vis = mu_w[:, [2, 4, 3]]
+        alpha_ref = torch.clamp(
+            ((tau_v * mu_v * mu_w_vis).sum(dim=1, keepdim=True) + 10.0)
+            / torch.clamp((tau_v * (mu_w_vis * mu_w_vis)).sum(dim=1, keepdim=True) + 10.0, min=1e-6),
+            0.3,
+            3.0,
+        )
+        mu_wc_ref = alpha_ref * mu_w
+        preds_ref, lvf_ref, vw_ref = bayesian_inverse_variance_fusion(
+            mu_v, sv, mu_wc_ref, sw, [2, 4, 3], 5, -4.0, 6.0
+        )
+        assert float((hb_out["preds"] - preds_ref).abs().max().item()) == 0.0
+        assert float((hb_out["log_var_fused"] - lvf_ref).abs().max().item()) == 0.0
+        assert float((hb_out["vis_weights"] - vw_ref).abs().max().item()) == 0.0
+        assert float((hb_out["alpha_t"] - alpha_ref).abs().max().item()) == 0.0
+        assert torch.equal(hb_out["log_var_w_eff"], hb_out["log_var_w"])
+
+        dg_out = dg_reload.forward_dict((wifi, video))
+        d_mu_v, d_glv, d_mu_w, d_glw = dg_reload._encode_heads((wifi, video))
+        zone_to_slot = {2: 0, 4: 1, 3: 2}
+        d_cols = []
+        for z in range(5):
+            if z in zone_to_slot:
+                k = zone_to_slot[z]
+                gz = torch.sigmoid(d_glv[:, k] - d_glw[:, z])
+                d_cols.append(gz * d_mu_v[:, k] + (1.0 - gz) * d_mu_w[:, z])
+            else:
+                d_cols.append(d_mu_w[:, z])
+        dg_preds_ref = torch.stack(d_cols, dim=1)
+        assert float((dg_out["preds"] - dg_preds_ref).abs().max().item()) == 0.0
+        assert torch.equal(dg_out["alpha_t"], torch.ones(5, 1))
+        assert torch.equal(dg_out["mu_w_cal"], dg_out["mu_w"])
+
+
+def test_v2_exact_scaled_wifi_variance_and_unclipped_nll_gradients(tmp_path: Path) -> None:
+    """Verify Var(alpha*W) = alpha^2 * sigma_w^2 and unclipped Beta-NLL gradients at scaled bounds."""
+    wifi_ckpt, video_ckpts = _write_fake_proto_b_ckpts(tmp_path / "ckpts")
+    wifi_cfg, video_cfg, fusion_cfg = _make_cfgs(wifi_ckpt, video_ckpts, scheme=3)
+
+    hb = HeteroBayesFusionNet(
+        wifi_cfg,
+        video_cfg,
+        fusion_cfg,
+        scale_wifi_var_by_alpha=True,
+        lambda_alpha=50.0,
+        alpha_min=0.85,
+        alpha_max=2.5,
+        log_var_min=-4.0,
+        log_var_max=6.0,
+    )
+    hb.eval()
+
+    # Check forward exact identity on real synthetic batch
+    wifi = _make_synthetic_wifi(batch=4, seed=31)
+    video = _make_textured_rgb(batch=4, num_cams=3)
+    with torch.no_grad():
+        out = hb.forward_dict((wifi, video))
+        alpha_t = out["alpha_t"]
+        s_v = out["log_var_v"]
+        s_w = out["log_var_w"]
+        s_w_eff_ref = s_w + 2.0 * torch.log(alpha_t)
+        assert float((out["log_var_w_eff"] - s_w_eff_ref).abs().max().item()) < 1e-6
+        tau_w_eff_ref = torch.exp(-s_w) / (alpha_t * alpha_t)
+        tau_w_eff_actual = torch.exp(-out["log_var_w_eff"])
+        assert float((tau_w_eff_actual - tau_w_eff_ref).abs().max().item()) < 1e-5
+        # Check visible weights and fused log_var
+        for k, z in enumerate([2, 4, 3]):
+            w_ref = torch.sigmoid(s_w_eff_ref[:, z] - s_v[:, k])
+            lvf_ref = -torch.logaddexp(-s_v[:, k], -s_w_eff_ref[:, z])
+            assert float((out["vis_weights"][:, k] - w_ref).abs().max().item()) < 1e-6
+            assert float((out["log_var_fused"][:, z] - lvf_ref).abs().max().item()) < 1e-6
+        # Blind zones use scaled variance s_w_eff
+        for z in [0, 1]:
+            assert float((out["log_var_fused"][:, z] - s_w_eff_ref[:, z]).abs().max().item()) < 1e-6
+
+    # Check analytical unclipped gradients in HeteroBayesLitModule._compute_loss when s_w_eff > 6.0
+    lit = HeteroBayesLitModule(
+        hb, optimizer=lambda params: torch.optim.Adam(params, lr=1e-3)
+    )
+    alpha_val = 2.0
+    raw_sw = torch.full((2, 5), 5.8, requires_grad=True)  # 5.8 + 2*ln(2) = 7.186 > 6.0!
+    raw_sv = torch.full((2, 3), 1.0, requires_grad=True)
+    alpha_t_t = torch.full((2, 1), alpha_val)
+    sw_eff = raw_sw + 2.0 * torch.log(alpha_t_t)
+    mu_v_t = torch.full((2, 3), 2.0)
+    mu_w_cal_t = torch.full((2, 5), 2.5)
+    preds_t, lvf_t, _ = bayesian_inverse_variance_fusion(
+        mu_v_t,
+        raw_sv,
+        mu_w_cal_t,
+        sw_eff,
+        [2, 4, 3],
+        5,
+        -4.0,
+        6.0,
+        log_var_w_min=-4.0 + 2.0 * math.log(0.85),
+        log_var_w_max=6.0 + 2.0 * math.log(2.5),
+    )
+    fake_out = {
+        "preds": preds_t,
+        "mu_v": mu_v_t,
+        "log_var_v": raw_sv,
+        "mu_w": mu_w_cal_t / alpha_val,
+        "mu_w_cal": mu_w_cal_t,
+        "log_var_w": raw_sw,
+        "log_var_w_eff": sw_eff,
+        "log_var_fused": lvf_t,
+    }
+    targets = torch.full((2, 5), 4.0)
+    _, parts = lit._compute_loss(fake_out, targets)
+    assert float(parts["wifi_nll"].item()) > 0.0
+    (parts["wifi_nll"] + parts["fused_nll"]).backward()
+    assert raw_sw.grad is not None and torch.isfinite(raw_sw.grad).all()
+    assert (raw_sw.grad.abs() > 0).all(), f"Expected unclipped nonzero grad at s_w_eff=7.186, got {raw_sw.grad}"
+
+
+def test_v2_all_gain_modes_and_detgate_gain_exactness(tmp_path: Path) -> None:
+    """Verify all 5 HeteroBayes and 4 DetGate gain modes against handwritten formulas."""
+    from src.models.components.heteroscedastic_fusion import (
+        DG_VALID_GAIN_MODES,
+        HB_VALID_GAIN_MODES,
+    )
+
+    wifi_ckpt, video_ckpts = _write_fake_proto_b_ckpts(tmp_path / "ckpts")
+    wifi_cfg, video_cfg, fusion_cfg = _make_cfgs(wifi_ckpt, video_ckpts, scheme=3)
+    wifi = _make_synthetic_wifi(batch=5, seed=13)
+    video = _make_textured_rgb(batch=5, num_cams=3)
+
+    # Invalid gain_mode rejected immediately
+    with pytest.raises(ValueError, match="Invalid HeteroBayes gain_mode"):
+        HeteroBayesFusionNet(wifi_cfg, video_cfg, fusion_cfg, gain_mode="nonexistent")
+    with pytest.raises(ValueError, match="Invalid DetGate gain_mode"):
+        DetGateFusionNet(wifi_cfg, video_cfg, fusion_cfg, gain_mode="precision_ridge")
+
+    lam, a_min, a_max, eq_w, eps_a = 50.0, 0.85, 2.5, 0.25, 1.0
+    # Test all 5 HB modes
+    for mode in HB_VALID_GAIN_MODES:
+        hb = HeteroBayesFusionNet(
+            wifi_cfg, video_cfg, fusion_cfg,
+            use_alpha_calib=True, gain_mode=mode,
+            lambda_alpha=lam, alpha_min=a_min, alpha_max=a_max,
+            equal_ridge_weight=eq_w, eps_alpha=eps_a,
+        ).eval()
+        with torch.no_grad():
+            out = hb.forward_dict((wifi, video))
+            mu_v = out["mu_v"]
+            mu_w_vis = out["mu_w"][:, [2, 4, 3]]
+            tau_v = torch.exp(-out["log_var_v"])
+            if mode == "identity":
+                expected = torch.ones((5, 1))
+            elif mode == "precision_ridge":
+                expected = torch.clamp(
+                    ((tau_v * mu_v * mu_w_vis).sum(1, keepdim=True) + lam)
+                    / ((tau_v * mu_w_vis * mu_w_vis).sum(1, keepdim=True) + lam),
+                    a_min, a_max,
+                )
+            elif mode == "equal_weight_ridge":
+                expected = torch.clamp(
+                    ((eq_w * mu_v * mu_w_vis).sum(1, keepdim=True) + lam)
+                    / ((eq_w * mu_w_vis * mu_w_vis).sum(1, keepdim=True) + lam),
+                    a_min, a_max,
+                )
+            elif mode == "mean_precision_ridge":
+                tbar = tau_v.mean(1, keepdim=True)
+                expected = torch.clamp(
+                    ((tbar * mu_v * mu_w_vis).sum(1, keepdim=True) + lam)
+                    / ((tbar * mu_w_vis * mu_w_vis).sum(1, keepdim=True) + lam),
+                    a_min, a_max,
+                )
+            elif mode == "pooled_ratio":
+                expected = torch.clamp(
+                    (torch.relu(mu_v).sum(1, keepdim=True) + eps_a)
+                    / (torch.relu(mu_w_vis).sum(1, keepdim=True) + eps_a),
+                    a_min, a_max,
+                )
+            else:
+                raise AssertionError(mode)
+            assert float((out["alpha_t"] - expected).abs().max().item()) < 1e-6, f"HB {mode} mismatch"
+
+    # use_alpha_calib=False forces identity even if gain_mode="pooled_ratio"
+    hb_off = HeteroBayesFusionNet(
+        wifi_cfg, video_cfg, fusion_cfg, use_alpha_calib=False, gain_mode="pooled_ratio"
+    ).eval()
+    with torch.no_grad():
+        assert torch.equal(hb_off.forward_dict((wifi, video))["alpha_t"], torch.ones(5, 1))
+
+    # Test all 4 DetGate modes (still exact 137,488 trainable params!)
+    for mode in DG_VALID_GAIN_MODES:
+        dg = DetGateFusionNet(
+            wifi_cfg, video_cfg, fusion_cfg,
+            use_alpha_calib=True, gain_mode=mode,
+            lambda_alpha=lam, alpha_min=a_min, alpha_max=a_max,
+            equal_ridge_weight=eq_w, eps_alpha=eps_a,
+        ).eval()
+        assert sum(p.numel() for p in dg.parameters() if p.requires_grad) == 137_488
+        with torch.no_grad():
+            out = dg.forward_dict((wifi, video))
+            mu_v = out["mu_v"]
+            mu_w = out["mu_w"]
+            mu_w_vis = mu_w[:, [2, 4, 3]]
+            g_v = out["vis_weights"]
+            if mode == "identity":
+                expected = torch.ones((5, 1))
+            elif mode == "equal_weight_ridge":
+                expected = torch.clamp(
+                    ((eq_w * mu_v * mu_w_vis).sum(1, keepdim=True) + lam)
+                    / ((eq_w * mu_w_vis * mu_w_vis).sum(1, keepdim=True) + lam),
+                    a_min, a_max,
+                )
+            elif mode == "pooled_ratio":
+                expected = torch.clamp(
+                    (torch.relu(mu_v).sum(1, keepdim=True) + eps_a)
+                    / (torch.relu(mu_w_vis).sum(1, keepdim=True) + eps_a),
+                    a_min, a_max,
+                )
+            elif mode == "gate_weight_ridge":
+                expected = torch.clamp(
+                    ((g_v * mu_v * mu_w_vis).sum(1, keepdim=True) + lam)
+                    / ((g_v * mu_w_vis * mu_w_vis).sum(1, keepdim=True) + lam),
+                    a_min, a_max,
+                )
+            else:
+                raise AssertionError(mode)
+            assert float((out["alpha_t"] - expected).abs().max().item()) < 1e-6, f"DG {mode} mismatch"
+            assert float((out["mu_w_cal"] - expected * mu_w).abs().max().item()) < 1e-6
+            # Blind zones equal alpha_t * mu_w
+            assert float((out["preds"][:, [0, 1]] - out["mu_w_cal"][:, [0, 1]]).abs().max().item()) < 1e-6
+            # Default forward returns (B, 5) tensor matching forward_dict["preds"]
+            assert torch.equal(dg((wifi, video)), out["preds"])
+
+
+def test_v2_split_quality_cues_energy_deficit_zero_leakage_and_wifi_corruption(tmp_path: Path) -> None:
+    """Test 4 cue bool combos, train-only wifi_ref_log_energy (zero val/test leak), & synthetic WiFi ops."""
+    wifi_ckpt, video_ckpts = _write_fake_proto_b_ckpts(tmp_path / "ckpts")
+    wifi_cfg, video_cfg, fusion_cfg = _make_cfgs(wifi_ckpt, video_ckpts, scheme=3)
+    wifi = _make_synthetic_wifi(batch=6, seed=41)
+    video = _make_textured_rgb(batch=6, num_cams=3)
+    targets = torch.rand(6, 5) * 5.0
+    dl = DataLoader(_PairDataset(wifi, video, targets), batch_size=3)
+
+    # All 4 (use_vis_quality_cues, use_wifi_quality_cues) combos build, fit, and forward cleanly
+    for vis_q in (False, True):
+        for wifi_q in (False, True):
+            hb = HeteroBayesFusionNet(
+                wifi_cfg, video_cfg, fusion_cfg,
+                use_vis_quality_cues=vis_q, use_wifi_quality_cues=wifi_q,
+            )
+            hb.fit_quality_cue_stats(dl)
+            out = hb.forward_dict((wifi[:2], video[:2]))
+            assert out["preds"].shape == (2, 5)
+            assert torch.isfinite(out["preds"]).all()
+
+    # use_wifi_energy_deficit_cue=True with effective use_wifi_quality_cues=False raises ValueError
+    with pytest.raises(ValueError, match="use_wifi_energy_deficit_cue"):
+        HeteroBayesFusionNet(
+            wifi_cfg, video_cfg, fusion_cfg,
+            use_wifi_quality_cues=False, use_wifi_energy_deficit_cue=True,
+        )
+
+    # Train-only wifi_ref_log_energy: poisoning val/test to 1e9 has ZERO effect on buffers
+    tr_dl = DataLoader(_PairDataset(wifi[:4], video[:4], targets[:4]), batch_size=2)
+    va_poison_dl = DataLoader(_PairDataset(torch.full((2, 1, 140, 80), 1e9), video[4:], targets[4:]), batch_size=2)
+    hb_clean = HeteroBayesFusionNet(
+        wifi_cfg, video_cfg, fusion_cfg, use_wifi_energy_deficit_cue=True
+    )
+    hb_with_poison_val = HeteroBayesFusionNet(
+        wifi_cfg, video_cfg, fusion_cfg, use_wifi_energy_deficit_cue=True
+    )
+    assert "wifi_ref_log_energy" in hb_clean.state_dict()
+    assert tuple(hb_clean.wifi_cue_mean.shape) == (4,)
+    assert sum(p.numel() for p in hb_clean.parameters() if p.requires_grad) == 137_552
+
+    hb_clean.fit_quality_cue_stats(tr_dl)
+    lit_poison = HeteroBayesLitModule(
+        hb_with_poison_val, optimizer=lambda params: torch.optim.Adam(params, lr=1e-3), fit_cue_stats_on_start=True
+    )
+    trainer = L.Trainer(
+        max_epochs=1, accelerator="cpu", devices=1, logger=False,
+        enable_progress_bar=False, enable_model_summary=False,
+        enable_checkpointing=False, num_sanity_val_steps=0,
+    )
+    trainer.fit(lit_poison, train_dataloaders=tr_dl, val_dataloaders=va_poison_dl)
+
+    assert float((hb_clean.wifi_ref_log_energy - hb_with_poison_val.wifi_ref_log_energy).abs().item()) == 0.0
+    assert float((hb_clean.wifi_cue_mean - hb_with_poison_val.wifi_cue_mean).abs().max().item()) == 0.0
+    assert float((hb_clean.wifi_cue_std - hb_with_poison_val.wifi_cue_std).abs().max().item()) == 0.0
+    assert bool(hb_clean.wifi_ref_log_energy_fitted.item()) is True
+
+    # energy_deficit monotonically rises as AP energy drops
+    ref_e = hb_clean.wifi_ref_log_energy
+    deficits = [
+        float(compute_wifi_quality_cues(wifi[:2] * s, ref_log_energy=ref_e)[:, 3].mean().item())
+        for s in (1.0, 0.7, 0.4, 0.15)
+    ]
+    assert all(deficits[i] <= deficits[i + 1] for i in range(len(deficits) - 1)), deficits
+    assert deficits[-1] > deficits[0]
+
+    # Configurable synthetic WiFi degradation: deterministic, valid ranges, spatial mask works
+    gen1 = torch.Generator().manual_seed(77)
+    gen2 = torch.Generator().manual_seed(77)
+    wm1 = sc.apply_seen_wifi_corruption(
+        wifi[0], gen1, wifi_scale_min=0.10, wifi_scale_max=0.95, wifi_spatial_mask_prob=1.0
+    )
+    wm2 = sc.apply_seen_wifi_corruption(
+        wifi[0], gen2, wifi_scale_min=0.10, wifi_scale_max=0.95, wifi_spatial_mask_prob=1.0
+    )
+    assert torch.equal(wm1, wm2)
+    assert float((wm1 == 0.0).float().mean().item()) >= 0.10  # spatial sub-block masked to zero
+    assert float(wm1.min().item()) >= 0.0
+
+    with pytest.raises(ValueError, match="wifi_scale_min"):
+        apply_train_corruption(wifi, video, wifi_scale_min=0.9, wifi_scale_max=0.2)
+    with pytest.raises(ValueError, match="wifi_spatial_mask_prob"):
+        apply_train_corruption(wifi, video, wifi_spatial_mask_prob=1.5)
+
+    # Zero executable torch.seed() calls in sensor_corruptions.py (and other Route 1 files)
+    for rel_path in (
+        "src/data/sensor_corruptions.py",
+        "src/models/components/heteroscedastic_fusion.py",
+        "src/models/hetero_bayes_module.py",
+        "scripts/eval_r1_degradation_grid.py",
+        "scripts/eval_r1_gain_swap.py",
+    ):
+        fpath = ROOT / rel_path
+        tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "seed"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "torch"
+            ):
+                raise AssertionError(f"Forbidden torch.seed() call in {rel_path}:{node.lineno}")
+    assert "r1_desmaps_raps" not in inspect.getsource(sc.apply_seen_wifi_corruption).lower()
+
+
+def test_v2_provenance_binned_calibration_npz_and_gain_swap_e2e(tmp_path: Path) -> None:
+    """Verify new provenance, binned calibration (incl. constant sigma), NPZ recompute, & 7+5 gain swap."""
+    from scripts.eval_r1_degradation_grid import (
+        compute_min_guard_gap_sec,
+        compute_predictive_calibration_metrics,
+        parse_ap_count_from_wifi_regime,
+    )
+    from scripts.eval_r1_gain_swap import (
+        DETGATE_GAIN_SWAP_RULES,
+        HB_GAIN_SWAP_RULES,
+        _evaluate_hb_rules,
+        format_markdown_report,
+        run_gain_swap_evaluation,
+    )
+
+    # Constant sigma must not crash 5-quantile binning
+    const_cal = compute_predictive_calibration_metrics(
+        mu=np.zeros(20), sigma=np.ones(20), target=np.linspace(-2.0, 2.0, 20), num_bins=5
+    )
+    assert len(const_cal["reliability_bins"]) == 5
+    assert sum(b["count"] for b in const_cal["reliability_bins"]) == 20
+    assert 0.0 <= const_cal["cov_50"] <= const_cal["cov_68"] <= const_cal["cov_90"] <= 1.0
+    assert np.isfinite(const_cal["gaussian_nll"])
+    assert math.isclose(const_cal["mean_width_90"], 2.0 * 1.64485363, rel_tol=1e-6)
+
+    # AP count mapping & Protocol B min guard gap: block 10 ends at 835, guard block 11 has 76 frames
+    # (836..911), and test block 12 starts at 912 => min |t_test - t_other| == 77s (>= 76s).
+    assert parse_ap_count_from_wifi_regime("wifi_clean_14ap") == 14
+    assert parse_ap_count_from_wifi_regime("unseen_r1_rap4") == 10
+    assert parse_ap_count_from_wifi_regime("unseen_r1_rap6") == 8
+    assert parse_ap_count_from_wifi_regime("unseen_r1_rap10") == 4
+    tr_idx, va_idx, te_idx = get_protocol_b_splits()
+    assert compute_min_guard_gap_sec(te_idx.tolist(), np.concatenate([tr_idx, va_idx]).tolist()) == 77
+
+    # Build HB (legacy 2fb90f58 mode) + DetGate models and run grid eval with --save-calibration-npz
+    wifi_ckpt, video_ckpts = _write_fake_proto_b_ckpts(tmp_path / "ckpts")
+    wifi_cfg, video_cfg, fusion_cfg = _make_cfgs(wifi_ckpt, video_ckpts, scheme=3)
+    hb = HeteroBayesFusionNet(wifi_cfg, video_cfg, fusion_cfg).eval()
+    dg = DetGateFusionNet(wifi_cfg, video_cfg, fusion_cfg).eval()
+
+    wifi_sub = _make_synthetic_wifi(batch=6, seed=55)
+    video_sub = _make_textured_rgb(batch=6, num_cams=3)
+    targets = torch.randint(0, 8, (6, 5)).float().numpy()
+    gt_total = targets.sum(axis=1)
+    wifi_by_regime = {
+        "wifi_clean_14ap": wifi_sub,
+        "unseen_r1_rap6": wifi_sub * 0.55,
+        "unseen_r1_rap10": wifi_sub * 0.25,
+    }
+    npz_path = tmp_path / "cal_arrays.npz"
+    grid_report = run_degradation_grid_evaluation(
+        wifi_by_regime=wifi_by_regime,
+        video_clean=video_sub,
+        targets=targets,
+        gt_total_raw=gt_total,
+        runners=[
+            make_fusion_runner("DetGate", dg, device=torch.device("cpu"), batch_size=3),
+            make_fusion_runner("HeteroBayes", hb, device=torch.device("cpu"), batch_size=3),
+        ],
+        video_list=fusion_cfg["video_indices"],
+        fusion_video_scheme=3,
+        frame_indices=te_idx[:6].tolist(),
+        save_calibration_npz=npz_path,
+        meta={"split_protocol": "contiguous_guard", "min_guard_gap_sec": 77},
+    )
+    meta = grid_report["meta"]
+    assert meta["gt_identity_verified"] is True
+    assert meta["active_cameras"] == [3, 5, 4]
+    assert meta["active_zone_indices"] == [2, 4, 3]
+    assert meta["min_guard_gap_sec"] == 77
+    assert len(meta["split_indices_sha256"]) == 64
+    assert "code_git_head" in meta and "code_git_dirty" in meta
+
+    # Verify visual & WiFi predictive calibration blocks
+    low_cal = grid_report["calibration"]["single_cam_v3"]["HeteroBayes"]["unseen_lowlight"]
+    assert "predictive_calibration" in low_cal
+    assert len(low_cal["predictive_calibration"]["reliability_bins"]) == 5
+    wifi_cal = grid_report["calibration"]["__wifi__"]["HeteroBayes"]
+    assert "raw" in wifi_cal["pooled"] and "scaled" in wifi_cal["pooled"]
+    assert wifi_cal["per_regime"]["unseen_r1_rap10"]["ap_count"] == 4
+
+    # Independently reconstruct Spearman rho from saved NPZ on disk
+    assert npz_path.exists()
+    with np.load(str(npz_path)) as npz:
+        sev = npz["single_cam_v3__HeteroBayes__unseen_lowlight__severity"]
+        sig_v = npz["single_cam_v3__HeteroBayes__unseen_lowlight__sigma_v"]
+        res_v = npz["single_cam_v3__HeteroBayes__unseen_lowlight__residual_v"]
+        assert sev.shape == sig_v.shape == res_v.shape
+        recomputed_rho = compute_spearman_rho(sig_v, sev)
+        assert recomputed_rho == low_cal["spearman_rho"]
+        assert "wifi__HeteroBayes__sigma_w_raw" in npz.files
+        assert "wifi__HeteroBayes__sigma_w_scaled" in npz.files
+        assert "wifi__HeteroBayes__ap_count" in npz.files
+
+    # Gain-swap end-to-end (7 HB + 5 DetGate rules)
+    gs_report = run_gain_swap_evaluation(
+        hb_model=hb,
+        dg_model=dg,
+        wifi_by_regime=wifi_by_regime,
+        video_clean=video_sub,
+        targets=targets,
+        gt_total_raw=gt_total,
+        video_list=fusion_cfg["video_indices"],
+        fusion_video_scheme=3,
+        frame_indices=te_idx[:6].tolist(),
+        batch_size=3,
+        device=torch.device("cpu"),
+        meta={"split_protocol": "contiguous_guard", "min_guard_gap_sec": 77},
+    )
+    expected_rules = set(HB_GAIN_SWAP_RULES) | set(DETGATE_GAIN_SWAP_RULES)
+    assert set(gs_report["summary"].keys()) == expected_rules
+    assert len(expected_rules) == 12
+    for rule_name, s in gs_report["summary"].items():
+        for k in ("S", "T", "S3", "S4", "S5", "U", "D", "cancel_pct", "V3_grid_mean", "AllCam_grid_mean", "alpha_mean"):
+            assert k in s and np.isfinite(s[k]), f"Missing/non-finite {k} in {rule_name}"
+        assert "grid_mean_alpha_bound_hit_rate" in s
+
+    md_text = format_markdown_report(gs_report)
+    assert "precision_ridge_scaled_var" in md_text
+    assert "detgate_with_hb_precision_ridge" in md_text
+
+    # Exact parity check: precision_ridge_raw_var matches direct model forward (<1e-6)
+    with torch.no_grad():
+        direct_out = hb.forward_dict((wifi_sub, video_sub))
+        mu_v, raw_sv, mu_w, raw_sw = hb._encode_heads((wifi_sub, video_sub))
+        heads = {
+            "mu_v": mu_v,
+            "log_var_v": torch.clamp(raw_sv, -4.0, 6.0),
+            "mu_w": mu_w,
+            "log_var_w": torch.clamp(raw_sw, -4.0, 6.0),
+        }
+        rule_outs, _ = _evaluate_hb_rules(
+            heads,
+            visible_zone_indices=[2, 4, 3],
+            output_size=5,
+            log_var_min=-4.0,
+            log_var_max=6.0,
+            lambda_alpha=hb.lambda_alpha,
+            alpha_min=hb.alpha_min,
+            alpha_max=hb.alpha_max,
+            equal_ridge_weight=0.25,
+            eps_alpha=1.0,
+        )
+        preds_raw_rule, alpha_raw_rule = rule_outs["precision_ridge_raw_var"]
+        assert float((preds_raw_rule - direct_out["preds"]).abs().max().item()) < 1e-6
+        assert float((alpha_raw_rule - direct_out["alpha_t"]).abs().max().item()) < 1e-6
+
+    # Verify shuffled_precision_ridge executes exact cyclic shift [1, 2, 0]
+    synth_heads = {
+        "mu_v": torch.tensor([[1.0, 2.0, 10.0]]),
+        "log_var_v": torch.tensor([[0.0, 2.0, -2.0]]),  # tau_v = [1.0, exp(-2), exp(2)]
+        "mu_w": torch.tensor([[0.5, 0.5, 1.0, 2.0, 4.0]]),
+        "log_var_w": torch.zeros((1, 5)),
+    }
+    synth_outs, _ = _evaluate_hb_rules(
+        synth_heads,
+        visible_zone_indices=[2, 4, 3],
+        output_size=5,
+        log_var_min=-4.0,
+        log_var_max=6.0,
+        lambda_alpha=10.0,
+        alpha_min=0.3,
+        alpha_max=3.0,
+        equal_ridge_weight=0.25,
+        eps_alpha=1.0,
+    )
+    tau_shuf = torch.exp(-synth_heads["log_var_v"])[:, [1, 2, 0]]
+    mu_w_vis = synth_heads["mu_w"][:, [2, 4, 3]]
+    expected_shuf_alpha = torch.clamp(
+        ((tau_shuf * synth_heads["mu_v"] * mu_w_vis).sum(1, keepdim=True) + 10.0)
+        / ((tau_shuf * mu_w_vis * mu_w_vis).sum(1, keepdim=True) + 10.0),
+        0.3,
+        3.0,
+    )
+    assert float((synth_outs["shuffled_precision_ridge"][1] - expected_shuf_alpha).abs().max().item()) < 1e-6
+
+
+def test_v2_hydra_configs_compose_and_weights_only_roundtrip(tmp_path: Path) -> None:
+    """Compose both new v2 configs, run 1-epoch fit -> test(best) -> fit(last), verify weights_only=True."""
+    hydra = pytest.importorskip("hydra")
+    from hydra import compose, initialize_config_dir
+    from hydra.core.global_hydra import GlobalHydra
+    from omegaconf import open_dict
+
+    wifi_ckpt, video_ckpts = _write_fake_proto_b_ckpts(tmp_path / "ckpts")
+    config_dir = str(ROOT / "configs")
+
+    wifi_all = _make_synthetic_wifi(batch=4, seed=63)
+    video_all = _make_textured_rgb(batch=4, num_cams=3)
+    labels_all = torch.randint(0, 8, (4, 5)).float()
+
+    class _DummyDM(L.LightningDataModule):
+        def __init__(self):
+            super().__init__()
+            self.save_hyperparameters(logger=False)
+
+        def train_dataloader(self):
+            return DataLoader(_PairDataset(wifi_all[:2], video_all[:2], labels_all[:2]), batch_size=2)
+
+        def val_dataloader(self):
+            return DataLoader(_PairDataset(wifi_all[2:], video_all[2:], labels_all[2:]), batch_size=2)
+
+        def test_dataloader(self):
+            return DataLoader(_PairDataset(wifi_all[2:], video_all[2:], labels_all[2:]), batch_size=2)
+
+    for exp_name, expected_cls, expected_params in (
+        ("proto_b_r1_hetero_v2", HeteroBayesLitModule, 137_552),
+        ("proto_b_r1_det_gate_gain", DetGateLitModule, 137_488),
+    ):
+        GlobalHydra.instance().clear()
+        with initialize_config_dir(version_base="1.3", config_dir=config_dir):
+            cfg = compose(config_name="train.yaml", overrides=[f"experiment={exp_name}"])
+        with open_dict(cfg):
+            cfg.paths.root_dir = str(ROOT)
+            cfg.model.net.wifi_config.pretrained_path = wifi_ckpt
+            cfg.model.net.video_config.pretrained_list = video_ckpts
+
+        assert float(cfg.model.wifi_scale_min) == pytest.approx(0.10)
+        assert float(cfg.model.wifi_scale_max) == pytest.approx(0.95)
+        assert float(cfg.model.wifi_spatial_mask_prob) == pytest.approx(0.25)
+
+        lit = hydra.utils.instantiate(cfg.model)
+        assert isinstance(lit, expected_cls)
+        n_params = sum(p.numel() for p in lit.net.parameters() if p.requires_grad)
+        assert n_params == expected_params, f"{exp_name} params={n_params} != {expected_params}"
+
+        dm = _DummyDM()
+        ckpt_dir = tmp_path / f"ckpt_{exp_name}"
+        ckpt_cb = ModelCheckpoint(
+            dirpath=str(ckpt_dir),
+            filename="best-{epoch:03d}",
+            monitor="val/mixed_sum_mae",
+            mode="min",
+            save_top_k=1,
+            save_last=True,
+        )
+        trainer = L.Trainer(
+            max_epochs=1, accelerator="cpu", devices=1, logger=False,
+            enable_progress_bar=False, enable_model_summary=False,
+            num_sanity_val_steps=0, callbacks=[ckpt_cb],
+        )
+        trainer.fit(lit, datamodule=dm)
+        best_p = ckpt_cb.best_model_path
+        last_p = ckpt_cb.last_model_path
+        assert Path(best_p).exists() and Path(last_p).exists()
+
+        # Verify weights_only=True load on BOTH best.ckpt and last.ckpt
+        raw_best = torch.load(best_p, map_location="cpu", weights_only=True)
+        raw_last = torch.load(last_p, map_location="cpu", weights_only=True)
+        assert "state_dict" in raw_best and "state_dict" in raw_last
+        assert bool(lit.net.cue_stats_fitted.item()) is True
+        if exp_name == "proto_b_r1_hetero_v2":
+            assert "net.wifi_ref_log_energy" in raw_best["state_dict"]
+            assert bool(lit.net.wifi_ref_log_energy_fitted.item()) is True
+
+        test_res = trainer.test(lit, datamodule=dm, ckpt_path="best")
+        assert len(test_res) == 1 and "test/sum_zone_mae" in test_res[0]
+
+        trainer2 = L.Trainer(
+            max_epochs=2, accelerator="cpu", devices=1, logger=False,
+            enable_progress_bar=False, enable_model_summary=False,
+            num_sanity_val_steps=0, enable_checkpointing=False,
+        )
+        trainer2.fit(lit, datamodule=dm, ckpt_path=last_p)
+        assert "val/mixed_sum_mae" in trainer2.callback_metrics

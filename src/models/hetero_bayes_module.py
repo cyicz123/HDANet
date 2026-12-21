@@ -165,6 +165,9 @@ class HeteroBayesLitModule(LightningModule):
         lambda_fused_nll: float = 0.5,
         corrupt_prob: float = 0.4,
         wifi_corrupt_prob: float = 0.25,
+        wifi_scale_min: float = 0.25,
+        wifi_scale_max: float = 0.85,
+        wifi_spatial_mask_prob: float = 0.0,
         val_corrupt_prob: float = 0.5,
         val_wifi_corrupt_prob: float = 0.25,
         val_corrupt_seed: int = 20261221,
@@ -172,6 +175,14 @@ class HeteroBayesLitModule(LightningModule):
         fit_cue_stats_on_start: bool = True,
         cue_stats_max_batches: Optional[int] = None,
     ) -> None:
+        if not (0.0 < float(wifi_scale_min) <= float(wifi_scale_max)):
+            raise ValueError(
+                f"Expected 0 < wifi_scale_min <= wifi_scale_max, got ({wifi_scale_min}, {wifi_scale_max})."
+            )
+        if not (0.0 <= float(wifi_spatial_mask_prob) <= 1.0):
+            raise ValueError(
+                f"Expected 0 <= wifi_spatial_mask_prob <= 1, got {wifi_spatial_mask_prob}."
+            )
         super().__init__()
         self._optimizer_factory = optimizer
         self._scheduler_factory = scheduler
@@ -211,24 +222,56 @@ class HeteroBayesLitModule(LightningModule):
         else:
             l_vis_nll = l_fused.new_zeros(())
 
-        l_wifi_nll = beta_nll_loss(
-            out["mu_w_cal"],
-            out["log_var_w"],
-            targets,
-            beta=beta,
-            log_var_min=lv_min,
-            log_var_max=lv_max,
-        )
-        l_fused_nll = beta_nll_loss(
-            out["preds"],
-            out["log_var_fused"],
-            targets,
-            beta=beta,
-            # Analytical lower bound of closed-form inverse-variance fusion:
-            # -logaddexp(-s_v, -s_w) >= log_var_min - ln(2)
-            log_var_min=lv_min - math.log(2.0),
-            log_var_max=lv_max,
-        )
+        scale_w_by_alpha = bool(getattr(self.net, "scale_wifi_var_by_alpha", False))
+        use_alpha_calib = bool(getattr(self.net, "use_alpha_calib", False))
+        gain_mode = str(getattr(self.net, "gain_mode", "identity"))
+        if scale_w_by_alpha:
+            if use_alpha_calib and gain_mode != "identity" and self.visible_zone_indices:
+                alpha_min = float(getattr(self.net, "alpha_min", 0.3))
+                alpha_max = float(getattr(self.net, "alpha_max", 3.0))
+                lv_w_min = lv_min + 2.0 * math.log(alpha_min)
+                lv_w_max = lv_max + 2.0 * math.log(alpha_max)
+            else:
+                lv_w_min = lv_min
+                lv_w_max = lv_max
+            lv_f_min = min(lv_min, lv_w_min) - math.log(2.0)
+            lv_f_max = max(lv_max, lv_w_max)
+            s_w_for_loss = out.get("log_var_w_eff", out["log_var_w"])
+            l_wifi_nll = beta_nll_loss(
+                out["mu_w_cal"],
+                s_w_for_loss,
+                targets,
+                beta=beta,
+                log_var_min=lv_w_min,
+                log_var_max=lv_w_max,
+            )
+            l_fused_nll = beta_nll_loss(
+                out["preds"],
+                out["log_var_fused"],
+                targets,
+                beta=beta,
+                log_var_min=lv_f_min,
+                log_var_max=lv_f_max,
+            )
+        else:
+            l_wifi_nll = beta_nll_loss(
+                out["mu_w_cal"],
+                out["log_var_w"],
+                targets,
+                beta=beta,
+                log_var_min=lv_min,
+                log_var_max=lv_max,
+            )
+            l_fused_nll = beta_nll_loss(
+                out["preds"],
+                out["log_var_fused"],
+                targets,
+                beta=beta,
+                # Analytical lower bound of closed-form inverse-variance fusion:
+                # -logaddexp(-s_v, -s_w) >= log_var_min - ln(2)
+                log_var_min=lv_min - math.log(2.0),
+                log_var_max=lv_max,
+            )
 
         total = (
             float(self.hparams.lambda_fused) * l_fused
@@ -246,7 +289,14 @@ class HeteroBayesLitModule(LightningModule):
     def _maybe_fit_cue_stats(self) -> None:
         if not bool(self.hparams.fit_cue_stats_on_start):
             return
-        if self.net is None or not getattr(self.net, "use_quality_cues", False):
+        if self.net is None:
+            return
+        default_cues = bool(getattr(self.net, "use_quality_cues", False))
+        needs_cues = bool(
+            getattr(self.net, "use_vis_quality_cues", default_cues)
+            or getattr(self.net, "use_wifi_quality_cues", default_cues)
+        )
+        if not needs_cues:
             return
         fitted_buf = getattr(self.net, "cue_stats_fitted", None)
         if fitted_buf is not None and bool(fitted_buf.item()):
@@ -295,6 +345,9 @@ class HeteroBayesLitModule(LightningModule):
             video,
             corrupt_prob=float(self.hparams.corrupt_prob),
             wifi_corrupt_prob=float(self.hparams.wifi_corrupt_prob),
+            wifi_scale_min=float(self.hparams.wifi_scale_min),
+            wifi_scale_max=float(self.hparams.wifi_scale_max),
+            wifi_spatial_mask_prob=float(self.hparams.wifi_spatial_mask_prob),
             norm_mode=str(self.hparams.video_norm_mode),
         )
         out = self.net.forward_dict((wifi_c, video_c))
@@ -337,6 +390,9 @@ class HeteroBayesLitModule(LightningModule):
             seed=int(self.hparams.val_corrupt_seed) + int(batch_idx),
             corrupt_prob=float(self.hparams.val_corrupt_prob),
             wifi_corrupt_prob=float(self.hparams.val_wifi_corrupt_prob),
+            wifi_scale_min=float(self.hparams.wifi_scale_min),
+            wifi_scale_max=float(self.hparams.wifi_scale_max),
+            wifi_spatial_mask_prob=float(self.hparams.wifi_spatial_mask_prob),
             norm_mode=str(self.hparams.video_norm_mode),
             generator=self._val_gen,
         )
@@ -435,6 +491,9 @@ class DetGateLitModule(HeteroBayesLitModule):
         compile: bool = False,
         corrupt_prob: float = 0.4,
         wifi_corrupt_prob: float = 0.25,
+        wifi_scale_min: float = 0.25,
+        wifi_scale_max: float = 0.85,
+        wifi_spatial_mask_prob: float = 0.0,
         val_corrupt_prob: float = 0.5,
         val_wifi_corrupt_prob: float = 0.25,
         val_corrupt_seed: int = 20261221,
@@ -454,6 +513,9 @@ class DetGateLitModule(HeteroBayesLitModule):
             lambda_fused_nll=0.0,
             corrupt_prob=corrupt_prob,
             wifi_corrupt_prob=wifi_corrupt_prob,
+            wifi_scale_min=wifi_scale_min,
+            wifi_scale_max=wifi_scale_max,
+            wifi_spatial_mask_prob=wifi_spatial_mask_prob,
             val_corrupt_prob=val_corrupt_prob,
             val_wifi_corrupt_prob=val_wifi_corrupt_prob,
             val_corrupt_seed=val_corrupt_seed,

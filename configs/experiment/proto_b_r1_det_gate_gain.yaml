@@ -1,0 +1,63 @@
+# @package _global_
+
+defaults:
+  - override /model: det_gate
+
+task_name: "proto_b_r1_det_gate_gain"
+tags: ["proto_b", "r1", "det_gate", "gain", "v2"]
+test: True
+
+model:
+  wifi_scale_min: 0.10
+  wifi_scale_max: 0.95
+  wifi_spatial_mask_prob: 0.25
+  net:
+    use_alpha_calib: true
+    gain_mode: "equal_weight_ridge"
+    lambda_alpha: 50.0
+    alpha_min: 0.85
+    alpha_max: 2.5
+    wifi_config:
+      pretrained_path: "${paths.root_dir}/logs/pretrain_proto_b/wifi_lenet_sa_proto_b.pth"
+      expected_split_protocol: "contiguous_guard"
+    video_config:
+      pretrained_list:
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v1_proto_b.pth"
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v2_proto_b.pth"
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v3_proto_b.pth"
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v4_proto_b.pth"
+        - "${paths.root_dir}/logs/pretrain_proto_b/video_resnet_v5_proto_b.pth"
+      expected_split_protocol: "contiguous_guard"
+
+data:
+  split_protocol: "contiguous_guard"
+  legacy_val_is_none: False
+  # Override wifi_file via CLI to switch between sw60 and bs1:
+  #   data.wifi_file=des_maps_wifi_fz15_sigma2_bs1.mat
+  wifi_file: "des_maps_wifi_fz15_sigma2_bs1_sw60.mat"
+  shuffle_train: True
+  batch_size: 128
+
+trainer:
+  min_epochs: 50
+  max_epochs: 300
+  check_val_every_n_epoch: 1
+
+callbacks:
+  model_checkpoint:
+    _target_: src.callbacks.warmup_callbacks.WarmupModelCheckpoint
+    monitor: "val/mixed_sum_mae"
+    mode: "min"
+    save_top_k: 1
+    save_last: True
+    min_epoch: 10
+  early_stopping:
+    _target_: src.callbacks.warmup_callbacks.WarmupEarlyStopping
+    monitor: "val/mixed_sum_mae"
+    patience: 60
+    mode: "min"
+    min_epoch: 10
+
+logger:
+  tensorboard:
+    name: "proto_b_r1_det_gate_gain"

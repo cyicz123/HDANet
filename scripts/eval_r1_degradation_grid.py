@@ -17,6 +17,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -110,6 +112,119 @@ def _deterministic_seed(base_seed: int, *parts: str) -> int:
     """Stable SHA256-derived seed (never uses Python's salted hash)."""
     digest = hashlib.sha256("::".join([str(base_seed), *parts]).encode("utf-8")).digest()
     return int.from_bytes(digest[:4], byteorder="little", signed=False)
+
+
+def compute_file_sha256(path: Path | str, chunk_size: int = 1024 * 1024) -> str:
+    """Compute SHA-256 hex digest of a file on disk."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_indices_sha256(indices: Sequence[int]) -> str:
+    """Compute deterministic SHA-256 hex digest of ordered evaluated timestamp indices."""
+    payload = ",".join(str(int(i)) for i in indices).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def compute_min_guard_gap_sec(
+    eval_indices: Sequence[int],
+    reference_indices: Sequence[int],
+) -> Optional[int]:
+    """Compute minimum ``|t_eval - t_ref|`` separation in seconds between index sets."""
+    a = np.asarray(eval_indices, dtype=np.int64)
+    b = np.asarray(reference_indices, dtype=np.int64)
+    if a.size == 0 or b.size == 0:
+        return None
+    a_sorted = np.sort(a)
+    b_sorted = np.sort(b)
+    pos = np.searchsorted(b_sorted, a_sorted)
+    diffs: List[np.ndarray] = []
+    valid_right = pos < len(b_sorted)
+    if np.any(valid_right):
+        diffs.append(np.abs(a_sorted[valid_right] - b_sorted[pos[valid_right]]))
+    valid_left = pos > 0
+    if np.any(valid_left):
+        diffs.append(np.abs(a_sorted[valid_left] - b_sorted[pos[valid_left] - 1]))
+    if not diffs:
+        return None
+    return int(min(int(d.min()) for d in diffs))
+
+
+def get_git_provenance(project_root: Path) -> Tuple[str, bool]:
+    """Return ``(git_head_sha, is_dirty)`` cleanly without raising if git is unavailable."""
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout.strip()
+        return head, bool(status)
+    except Exception:
+        return "unknown", False
+
+
+def verify_gt_identity(
+    targets_5z: np.ndarray,
+    gt_total_raw: np.ndarray,
+    tol: float = 1e-6,
+) -> bool:
+    """Strictly verify ``abs(targets_5z.sum(1) - gt_total_raw).max() <= tol``."""
+    t = np.asarray(targets_5z, dtype=np.float64)
+    g = np.asarray(gt_total_raw, dtype=np.float64).reshape(-1)
+    if t.ndim != 2 or t.shape[0] != g.shape[0]:
+        raise AssertionError(
+            f"GT identity shape mismatch: targets_5z={t.shape}, gt_total_raw={g.shape}"
+        )
+    if t.shape[0] == 0:
+        return True
+    max_err = float(np.max(np.abs(t.sum(axis=1) - g)))
+    if not np.isfinite(max_err) or max_err > float(tol):
+        raise AssertionError(
+            f"GT identity violated: max |sum(gt_5z) - gt_total| = {max_err} > {tol}"
+        )
+    return True
+
+
+def parse_ap_count_from_wifi_regime(regime_name: str, total_aps: int = 14) -> int:
+    """Map canonical WiFi regime names to active AP count (14, 10, 8, 4)."""
+    name = str(regime_name).lower()
+    if "clean" in name and "14ap" in name:
+        return int(total_aps)
+    m_rem = re.search(r"rap(\d+)", name)
+    if m_rem:
+        return max(0, int(total_aps) - int(m_rem.group(1)))
+    m_abs = re.search(r"(\d+)ap", name)
+    if m_abs:
+        return int(m_abs.group(1))
+    return int(total_aps)
+
+
+def resolve_ckpt_path(ckpt_path: str, project_root: Path) -> Path:
+    """Resolve a checkpoint path relative to cwd first, then ``project_root``."""
+    p = Path(ckpt_path)
+    if p.is_absolute() or p.exists():
+        return p.resolve()
+    cand = project_root / p
+    if cand.exists():
+        return cand.resolve()
+    return p.resolve()
 
 
 def resolve_single_cam_v3_slot(
@@ -231,6 +346,89 @@ def compute_spearman_rho(values: np.ndarray, severities: np.ndarray) -> Optional
     return rho
 
 
+def compute_predictive_calibration_metrics(
+    mu: np.ndarray,
+    sigma: np.ndarray,
+    target: np.ndarray,
+    *,
+    num_bins: int = 5,
+) -> Dict[str, Any]:
+    """Compute true predictive calibration metrics (pure NumPy, zero sklearn).
+
+    Includes 5-quantile reliability bins (safe under constant/tied ``sigma`` via stable
+    rank splitting), empirical coverage ``cov_50/68/90``, ``mean_width_90``, and mean
+    held-out Gaussian NLL.
+    """
+    mu_f = np.asarray(mu, dtype=np.float64).reshape(-1)
+    sig_f = np.maximum(np.asarray(sigma, dtype=np.float64).reshape(-1), 1e-12)
+    y_f = np.asarray(target, dtype=np.float64).reshape(-1)
+    if not (mu_f.shape == sig_f.shape == y_f.shape):
+        raise ValueError(
+            f"Expected matching arrays for calibration, got {mu_f.shape}, {sig_f.shape}, {y_f.shape}"
+        )
+    if mu_f.size == 0:
+        return {
+            "num_samples": 0,
+            "mean_pred_sigma": None,
+            "empirical_rms": None,
+            "mean_abs_err": None,
+            "cov_50": None,
+            "cov_68": None,
+            "cov_90": None,
+            "mean_width_90": None,
+            "gaussian_nll": None,
+            "reliability_bins": [],
+        }
+
+    residual = y_f - mu_f
+    abs_err = np.abs(residual)
+    sq_err = residual * residual
+    var_f = sig_f * sig_f
+
+    z_50 = 0.67448975
+    z_68 = 1.0
+    z_90 = 1.64485363
+
+    cov_50 = float(np.mean(abs_err <= z_50 * sig_f))
+    cov_68 = float(np.mean(abs_err <= z_68 * sig_f))
+    cov_90 = float(np.mean(abs_err <= z_90 * sig_f))
+    mean_width_90 = float(2.0 * z_90 * np.mean(sig_f))
+    gaussian_nll = float(np.mean(0.5 * (sq_err / var_f + np.log(2.0 * np.pi * var_f))))
+
+    # Rank-based quantile binning handles constant/tied sigma without crashing.
+    order = np.argsort(sig_f, kind="mergesort")
+    n_bins = max(1, min(int(num_bins), int(order.size)))
+    chunks = np.array_split(order, n_bins)
+    reliability_bins: List[Dict[str, Any]] = []
+    for b_idx, idx in enumerate(chunks):
+        if idx.size == 0:
+            continue
+        reliability_bins.append(
+            {
+                "bin_idx": int(b_idx),
+                "count": int(idx.size),
+                "sigma_min": float(np.min(sig_f[idx])),
+                "sigma_max": float(np.max(sig_f[idx])),
+                "mean_pred_sigma": float(np.mean(sig_f[idx])),
+                "empirical_rms": float(np.sqrt(np.mean(sq_err[idx]))),
+                "mean_abs_err": float(np.mean(abs_err[idx])),
+            }
+        )
+
+    return {
+        "num_samples": int(mu_f.size),
+        "mean_pred_sigma": float(np.mean(sig_f)),
+        "empirical_rms": float(np.sqrt(np.mean(sq_err))),
+        "mean_abs_err": float(np.mean(abs_err)),
+        "cov_50": cov_50,
+        "cov_68": cov_68,
+        "cov_90": cov_90,
+        "mean_width_90": mean_width_90,
+        "gaussian_nll": gaussian_nll,
+        "reliability_bins": reliability_bins,
+    }
+
+
 def _summarize_cell_metrics(
     preds: np.ndarray,
     targets: np.ndarray,
@@ -333,6 +531,10 @@ def make_fusion_runner(
         vw_list: List[np.ndarray] = []
         lvv_list: List[np.ndarray] = []
         lvw_list: List[np.ndarray] = []
+        lvw_eff_list: List[np.ndarray] = []
+        mu_v_list: List[np.ndarray] = []
+        mu_w_list: List[np.ndarray] = []
+        mu_w_cal_list: List[np.ndarray] = []
         alpha_list: List[np.ndarray] = []
 
         for start in range(0, n, batch_size):
@@ -348,6 +550,14 @@ def make_fusion_runner(
                     lvv_list.append(out["log_var_v"].detach().cpu().numpy())
                 if out.get("log_var_w") is not None:
                     lvw_list.append(out["log_var_w"].detach().cpu().numpy())
+                if out.get("log_var_w_eff") is not None:
+                    lvw_eff_list.append(out["log_var_w_eff"].detach().cpu().numpy())
+                if out.get("mu_v") is not None:
+                    mu_v_list.append(out["mu_v"].detach().cpu().numpy())
+                if out.get("mu_w") is not None:
+                    mu_w_list.append(out["mu_w"].detach().cpu().numpy())
+                if out.get("mu_w_cal") is not None:
+                    mu_w_cal_list.append(out["mu_w_cal"].detach().cpu().numpy())
                 if out.get("alpha_t") is not None:
                     alpha_list.append(out["alpha_t"].detach().cpu().numpy())
             else:
@@ -359,6 +569,10 @@ def make_fusion_runner(
             "vis_weights": np.concatenate(vw_list, axis=0) if vw_list else None,
             "log_var_v": np.concatenate(lvv_list, axis=0) if lvv_list else None,
             "log_var_w": np.concatenate(lvw_list, axis=0) if lvw_list else None,
+            "log_var_w_eff": np.concatenate(lvw_eff_list, axis=0) if lvw_eff_list else None,
+            "mu_v": np.concatenate(mu_v_list, axis=0) if mu_v_list else None,
+            "mu_w": np.concatenate(mu_w_list, axis=0) if mu_w_list else None,
+            "mu_w_cal": np.concatenate(mu_w_cal_list, axis=0) if mu_w_cal_list else None,
             "alpha_t": np.concatenate(alpha_list, axis=0) if alpha_list else None,
         }
 
@@ -440,16 +654,21 @@ def _evaluate_calibration_sweeps(
     wifi_clean: torch.Tensor,
     runners: Sequence[ModelRunner],
     *,
+    scope_name: str,
     scope_slots: Sequence[int],
     scope_camera_ids: Sequence[int],
     norm_mode: str,
     eval_seed: int,
     cam_slot_for_cal: int = 0,
-) -> Dict[str, Any]:
-    """Compute Spearman rho(sigma_v, severity) and AUROC(degraded vs clean) on 5-level sweeps."""
+    targets_np: Optional[np.ndarray] = None,
+    active_zone_indices: Optional[Sequence[int]] = None,
+    timestamps_np: Optional[np.ndarray] = None,
+    cal_npz_arrays: Optional[Dict[str, np.ndarray]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Compute Spearman rho, AUROC, and true binned predictive calibration on visual sweeps."""
     sigma_runners = [r for r in runners if r.has_sigma_v]
     if not sigma_runners:
-        return {}
+        return {}, {}
 
     sweep_specs: Dict[str, List[Tuple[float, Callable[[], torch.Tensor]]]] = {
         "unseen_lowlight": [
@@ -505,7 +724,24 @@ def _evaluate_calibration_sweeps(
         video_clean, mode="black", camera_slots=scope_slots, norm_mode=norm_mode
     )
 
+    target_zone_idx: Optional[int] = None
+    y_zone: Optional[np.ndarray] = None
+    if (
+        targets_np is not None
+        and active_zone_indices is not None
+        and 0 <= int(cam_slot_for_cal) < len(active_zone_indices)
+    ):
+        target_zone_idx = int(active_zone_indices[int(cam_slot_for_cal)])
+        y_zone = np.asarray(targets_np[:, target_zone_idx], dtype=np.float64)
+
+    ts_arr = (
+        np.asarray(timestamps_np, dtype=np.int64)
+        if timestamps_np is not None
+        else np.arange(int(video_clean.shape[0]), dtype=np.int64)
+    )
+
     results: Dict[str, Any] = {}
+    summary_results: Dict[str, Any] = {}
     for runner in sigma_runners:
         model_cal: Dict[str, Any] = {}
         clean_out = runner.predict_fn(wifi_clean, video_clean)
@@ -513,10 +749,31 @@ def _evaluate_calibration_sweeps(
         if clean_lvv is None or clean_lvv.shape[1] <= cam_slot_for_cal:
             continue
         clean_sigma = np.exp(0.5 * np.clip(clean_lvv[:, cam_slot_for_cal], -20.0, 20.0))
+        clean_mu_arr = clean_out.get("mu_v")
+        clean_mu = (
+            np.asarray(clean_mu_arr[:, cam_slot_for_cal], dtype=np.float64)
+            if clean_mu_arr is not None
+            else None
+        )
+
+        pooled_mu_parts: List[np.ndarray] = []
+        pooled_sig_parts: List[np.ndarray] = []
+        pooled_y_parts: List[np.ndarray] = []
+
+        if clean_mu is not None and y_zone is not None:
+            clean_cal = compute_predictive_calibration_metrics(clean_mu, clean_sigma, y_zone)
+            pooled_mu_parts.append(clean_mu)
+            pooled_sig_parts.append(clean_sigma)
+            pooled_y_parts.append(y_zone)
+        else:
+            clean_cal = None
 
         for sweep_name, level_pairs in sweep_videos.items():
             all_sigmas: List[np.ndarray] = []
             all_sevs: List[np.ndarray] = []
+            all_mus: List[np.ndarray] = []
+            all_ys: List[np.ndarray] = []
+            all_ts: List[np.ndarray] = []
             level_means: List[Dict[str, float]] = []
             degraded_sigmas: List[np.ndarray] = []
 
@@ -527,6 +784,12 @@ def _evaluate_calibration_sweeps(
                 sig = np.exp(0.5 * np.clip(lvv[:, cam_slot_for_cal], -20.0, 20.0))
                 all_sigmas.append(sig)
                 all_sevs.append(np.full_like(sig, fill_value=float(sev), dtype=np.float64))
+                all_ts.append(ts_arr)
+                mu_arr = out.get("mu_v")
+                if mu_arr is not None:
+                    all_mus.append(np.asarray(mu_arr[:, cam_slot_for_cal], dtype=np.float64))
+                if y_zone is not None:
+                    all_ys.append(y_zone)
                 level_means.append(
                     {"severity": float(sev), "mean_sigma_v": float(np.mean(sig))}
                 )
@@ -542,18 +805,37 @@ def _evaluate_calibration_sweeps(
                 axis=0,
             )
 
-            model_cal[sweep_name] = {
+            sweep_entry: Dict[str, Any] = {
                 "spearman_rho": compute_spearman_rho(cat_sig, cat_sev),
                 "auroc_degraded_vs_clean": compute_auroc(auroc_scores, auroc_labels),
                 "levels": level_means,
             }
+            if all_mus and all_ys:
+                cat_mu = np.concatenate(all_mus, axis=0)
+                cat_y = np.concatenate(all_ys, axis=0)
+                cat_res = cat_y - cat_mu
+                sweep_entry["predictive_calibration"] = compute_predictive_calibration_metrics(
+                    cat_mu, cat_sig, cat_y
+                )
+                pooled_mu_parts.append(cat_mu)
+                pooled_sig_parts.append(cat_sig)
+                pooled_y_parts.append(cat_y)
+                if cal_npz_arrays is not None:
+                    prefix = f"{scope_name}__{runner.name}__{sweep_name}"
+                    cal_npz_arrays[f"{prefix}__severity"] = cat_sev.astype(np.float64)
+                    cal_npz_arrays[f"{prefix}__sigma_v"] = cat_sig.astype(np.float64)
+                    cal_npz_arrays[f"{prefix}__residual_v"] = cat_res.astype(np.float64)
+                    cal_npz_arrays[f"{prefix}__mu_v"] = cat_mu.astype(np.float64)
+                    cal_npz_arrays[f"{prefix}__target_v"] = cat_y.astype(np.float64)
+                    cal_npz_arrays[f"{prefix}__timestamps"] = np.concatenate(all_ts, axis=0)
+            model_cal[sweep_name] = sweep_entry
 
         # Blackout vs clean AUROC
         blk_out = runner.predict_fn(wifi_clean, blackout_video)
         blk_lvv = blk_out["log_var_v"]
         assert blk_lvv is not None
         blk_sigma = np.exp(0.5 * np.clip(blk_lvv[:, cam_slot_for_cal], -20.0, 20.0))
-        model_cal["unseen_blackout"] = {
+        blk_entry: Dict[str, Any] = {
             "mean_sigma_v_clean": float(np.mean(clean_sigma)),
             "mean_sigma_v_blackout": float(np.mean(blk_sigma)),
             "auroc_degraded_vs_clean": compute_auroc(
@@ -564,9 +846,130 @@ def _evaluate_calibration_sweeps(
                 ),
             ),
         }
+        blk_mu_arr = blk_out.get("mu_v")
+        if blk_mu_arr is not None and y_zone is not None:
+            blk_mu = np.asarray(blk_mu_arr[:, cam_slot_for_cal], dtype=np.float64)
+            blk_entry["predictive_calibration"] = compute_predictive_calibration_metrics(
+                blk_mu, blk_sigma, y_zone
+            )
+            if clean_cal is not None:
+                blk_entry["clean_predictive_calibration"] = clean_cal
+            pooled_mu_parts.append(blk_mu)
+            pooled_sig_parts.append(blk_sigma)
+            pooled_y_parts.append(y_zone)
+            if cal_npz_arrays is not None:
+                prefix = f"{scope_name}__{runner.name}__unseen_blackout"
+                cal_npz_arrays[f"{prefix}__severity"] = np.ones_like(blk_sigma, dtype=np.float64)
+                cal_npz_arrays[f"{prefix}__sigma_v"] = blk_sigma.astype(np.float64)
+                cal_npz_arrays[f"{prefix}__residual_v"] = (y_zone - blk_mu).astype(np.float64)
+                cal_npz_arrays[f"{prefix}__mu_v"] = blk_mu.astype(np.float64)
+                cal_npz_arrays[f"{prefix}__target_v"] = y_zone.astype(np.float64)
+                cal_npz_arrays[f"{prefix}__timestamps"] = ts_arr
+        model_cal["unseen_blackout"] = blk_entry
         results[runner.name] = model_cal
 
-    return results
+        if pooled_mu_parts:
+            summary_results[runner.name] = {
+                "target_zone_index": target_zone_idx,
+                "clean": clean_cal,
+                "all_sweeps_pooled": compute_predictive_calibration_metrics(
+                    np.concatenate(pooled_mu_parts, axis=0),
+                    np.concatenate(pooled_sig_parts, axis=0),
+                    np.concatenate(pooled_y_parts, axis=0),
+                ),
+            }
+
+    return results, summary_results
+
+
+def _evaluate_wifi_calibration(
+    *,
+    wifi_by_regime: Dict[str, torch.Tensor],
+    runners: Sequence[ModelRunner],
+    raw_out_cache: Dict[Tuple[str, str, str, str], Dict[str, Optional[np.ndarray]]],
+    targets_np: np.ndarray,
+    timestamps_np: np.ndarray,
+    cal_npz_arrays: Optional[Dict[str, np.ndarray]] = None,
+) -> Dict[str, Any]:
+    """Compute true predictive calibration for WiFi head (raw & alpha-scaled, all 5 zones)."""
+    wifi_cal: Dict[str, Any] = {}
+    for runner in runners:
+        if not runner.has_sigma_v:
+            continue
+        per_regime: Dict[str, Any] = {}
+        pooled_mu_raw: List[np.ndarray] = []
+        pooled_mu_cal: List[np.ndarray] = []
+        pooled_sig_raw: List[np.ndarray] = []
+        pooled_sig_scaled: List[np.ndarray] = []
+        pooled_y: List[np.ndarray] = []
+        pooled_ap: List[np.ndarray] = []
+        pooled_alpha: List[np.ndarray] = []
+        pooled_ts: List[np.ndarray] = []
+
+        for w_name in wifi_by_regime:
+            key = ("__clean__", "clean", w_name, runner.name)
+            out = raw_out_cache.get(key)
+            if out is None:
+                continue
+            lvw = out.get("log_var_w")
+            mu_w = out.get("mu_w")
+            if lvw is None or mu_w is None:
+                continue
+            mu_w_cal = out.get("mu_w_cal")
+            if mu_w_cal is None:
+                mu_w_cal = mu_w
+            alpha_t = out.get("alpha_t")
+            if alpha_t is None:
+                alpha_t = np.ones((mu_w.shape[0], 1), dtype=np.float64)
+            else:
+                alpha_t = np.asarray(alpha_t, dtype=np.float64).reshape(-1, 1)
+
+            sigma_w_raw = np.exp(0.5 * np.clip(np.asarray(lvw, dtype=np.float64), -20.0, 20.0))
+            sigma_w_scaled = sigma_w_raw * alpha_t
+            ap_count = parse_ap_count_from_wifi_regime(w_name)
+
+            per_regime[w_name] = {
+                "ap_count": int(ap_count),
+                "mean_alpha_t": float(np.mean(alpha_t)),
+                "raw": compute_predictive_calibration_metrics(mu_w, sigma_w_raw, targets_np),
+                "scaled": compute_predictive_calibration_metrics(mu_w_cal, sigma_w_scaled, targets_np),
+            }
+            pooled_mu_raw.append(np.asarray(mu_w, dtype=np.float64))
+            pooled_mu_cal.append(np.asarray(mu_w_cal, dtype=np.float64))
+            pooled_sig_raw.append(sigma_w_raw)
+            pooled_sig_scaled.append(sigma_w_scaled)
+            pooled_y.append(targets_np)
+            pooled_ap.append(np.full((mu_w.shape[0],), int(ap_count), dtype=np.int64))
+            pooled_alpha.append(alpha_t.reshape(-1))
+            pooled_ts.append(timestamps_np)
+
+        if pooled_mu_raw:
+            cat_mu_raw = np.concatenate(pooled_mu_raw, axis=0)
+            cat_mu_cal = np.concatenate(pooled_mu_cal, axis=0)
+            cat_sig_raw = np.concatenate(pooled_sig_raw, axis=0)
+            cat_sig_scaled = np.concatenate(pooled_sig_scaled, axis=0)
+            cat_y = np.concatenate(pooled_y, axis=0)
+            cat_ap = np.concatenate(pooled_ap, axis=0)
+            cat_alpha = np.concatenate(pooled_alpha, axis=0)
+            cat_ts = np.concatenate(pooled_ts, axis=0)
+            wifi_cal[runner.name] = {
+                "per_regime": per_regime,
+                "pooled": {
+                    "raw": compute_predictive_calibration_metrics(cat_mu_raw, cat_sig_raw, cat_y),
+                    "scaled": compute_predictive_calibration_metrics(cat_mu_cal, cat_sig_scaled, cat_y),
+                },
+            }
+            if cal_npz_arrays is not None:
+                prefix = f"wifi__{runner.name}"
+                cal_npz_arrays[f"{prefix}__ap_count"] = cat_ap
+                cal_npz_arrays[f"{prefix}__sigma_w_raw"] = cat_sig_raw
+                cal_npz_arrays[f"{prefix}__sigma_w_scaled"] = cat_sig_scaled
+                cal_npz_arrays[f"{prefix}__mu_w_raw"] = cat_mu_raw
+                cal_npz_arrays[f"{prefix}__mu_w_cal"] = cat_mu_cal
+                cal_npz_arrays[f"{prefix}__target_w"] = cat_y
+                cal_npz_arrays[f"{prefix}__alpha_t"] = cat_alpha
+                cal_npz_arrays[f"{prefix}__timestamps"] = cat_ts
+    return wifi_cal
 
 
 def run_degradation_grid_evaluation(
@@ -588,6 +991,7 @@ def run_degradation_grid_evaluation(
     frame_indices: Optional[Sequence[int]] = None,
     full_video_clean: Optional[torch.Tensor] = None,
     allowed_history_indices: Optional[Sequence[int]] = None,
+    save_calibration_npz: Optional[str | Path] = None,
     meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run the full deterministic 2D degradation grid evaluation and return JSON-ready dict."""
@@ -595,6 +999,7 @@ def run_degradation_grid_evaluation(
         raise ValueError("wifi_by_regime must include 'wifi_clean_14ap'.")
 
     active_cams = [int(c) for c in list(video_list)[: int(fusion_video_scheme)]]
+    active_zone_indices = [c - 1 for c in active_cams]
     if scopes is None:
         all_slots = list(range(fusion_video_scheme))
         v3_slot = resolve_single_cam_v3_slot(video_list, fusion_video_scheme, target_cam=3)
@@ -613,28 +1018,52 @@ def run_degradation_grid_evaluation(
 
     targets_np = np.asarray(targets, dtype=np.float64)
     gt_total_np = np.asarray(gt_total_raw, dtype=np.float64)
+    gt_identity_ok = verify_gt_identity(targets_np, gt_total_np)
     wifi_clean = wifi_by_regime["wifi_clean_14ap"]
 
+    timestamps_list = (
+        [int(i) for i in frame_indices]
+        if frame_indices is not None
+        else list(range(int(len(targets_np))))
+    )
+    timestamps_np = np.asarray(timestamps_list, dtype=np.int64)
+    split_indices_sha256 = compute_indices_sha256(timestamps_list)
+    project_root = Path(__file__).resolve().parents[1]
+    git_head, git_dirty = get_git_provenance(project_root)
+
+    base_meta: Dict[str, Any] = {
+        "eval_seed": int(eval_seed),
+        "norm_mode": str(norm_mode),
+        "fusion_video_scheme": int(fusion_video_scheme),
+        "video_list": [int(c) for c in video_list],
+        "active_cameras": active_cams,
+        "active_zone_indices": active_zone_indices,
+        "gt_identity_verified": bool(gt_identity_ok),
+        "split_indices_sha256": split_indices_sha256,
+        "min_guard_gap_sec": None,
+        "checkpoint_sha256": {},
+        "code_git_head": git_head,
+        "code_git_dirty": bool(git_dirty),
+        "freeze_boundary_rule": str(freeze_boundary_rule),
+        "num_samples": int(len(targets_np)),
+        "models": [r.name for r in runners],
+        "wifi_regimes_evaluated": list(wifi_by_regime.keys()),
+        "wifi_regimes_missing": list(missing_wifi_regimes or []),
+        "scopes": {k: [int(s) for s in v] for k, v in scopes.items()},
+    }
+    if meta:
+        base_meta.update(meta)
+
     report: Dict[str, Any] = {
-        "meta": {
-            "eval_seed": int(eval_seed),
-            "norm_mode": str(norm_mode),
-            "fusion_video_scheme": int(fusion_video_scheme),
-            "video_list": [int(c) for c in video_list],
-            "active_cameras": active_cams,
-            "freeze_boundary_rule": str(freeze_boundary_rule),
-            "num_samples": int(len(targets_np)),
-            "models": [r.name for r in runners],
-            "wifi_regimes_evaluated": list(wifi_by_regime.keys()),
-            "wifi_regimes_missing": list(missing_wifi_regimes or []),
-            "scopes": {k: [int(s) for s in v] for k, v in scopes.items()},
-            **(meta or {}),
-        },
+        "meta": base_meta,
         "visual_regimes": {},
         "wireless_regimes": {},
         "grid_2d": {},
         "calibration": {},
     }
+    cal_npz_arrays: Optional[Dict[str, np.ndarray]] = (
+        {"timestamps": timestamps_np} if save_calibration_npz is not None else None
+    )
 
     # Cache exact runner cell results keyed by (scope_or_clean, visual_regime, wifi_regime, runner_name)
     # so shared cells across wireless_regimes / visual_regimes / grid_2d are evaluated exactly once.
@@ -734,16 +1163,41 @@ def run_degradation_grid_evaluation(
             cam_slot_cal = int(scope_slots[scope_camera_ids.index(3)])
         else:
             cam_slot_cal = int(scope_slots[0]) if scope_slots else 0
-        report["calibration"][scope_name] = _evaluate_calibration_sweeps(
+        vis_cal, vis_summary = _evaluate_calibration_sweeps(
             video_clean=video_clean,
             wifi_clean=wifi_clean,
             runners=runners,
+            scope_name=scope_name,
             scope_slots=scope_slots,
             scope_camera_ids=scope_camera_ids,
             norm_mode=norm_mode,
             eval_seed=eval_seed,
             cam_slot_for_cal=cam_slot_cal,
+            targets_np=targets_np,
+            active_zone_indices=active_zone_indices,
+            timestamps_np=timestamps_np,
+            cal_npz_arrays=cal_npz_arrays,
         )
+        report["calibration"][scope_name] = vis_cal
+        if vis_summary:
+            report["calibration"].setdefault("__visual_summary__", {})[scope_name] = vis_summary
+
+    wifi_cal = _evaluate_wifi_calibration(
+        wifi_by_regime=wifi_by_regime,
+        runners=runners,
+        raw_out_cache=raw_out_cache,
+        targets_np=targets_np,
+        timestamps_np=timestamps_np,
+        cal_npz_arrays=cal_npz_arrays,
+    )
+    if wifi_cal:
+        report["calibration"]["__wifi__"] = wifi_cal
+
+    if save_calibration_npz is not None and cal_npz_arrays is not None:
+        npz_path = Path(save_calibration_npz)
+        npz_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(str(npz_path), **cal_npz_arrays)
+        report["meta"]["calibration_npz_path"] = str(npz_path)
 
     return report
 
@@ -786,22 +1240,39 @@ def _load_lightning_ckpt_model(
     return model, ckpt_dm_hparams, cfg_split_protocol
 
 
+def _infer_experiment_from_ckpt(ckpt_path: Path, default_experiment: str) -> str:
+    """Infer v2 experiment name from checkpoint state_dict keys when no ``exp::`` prefix is given."""
+    if default_experiment not in ("proto_b_r1_hetero_bayes", "proto_b_r1_det_gate"):
+        return default_experiment
+    try:
+        ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+        sd = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
+        if isinstance(sd, dict) and any("wifi_ref_log_energy" in k for k in sd.keys()):
+            if default_experiment == "proto_b_r1_hetero_bayes":
+                return "proto_b_r1_hetero_v2"
+    except Exception:
+        pass
+    return default_experiment
+
+
 def _load_model_spec(
     spec: str,
     *,
     default_experiment: str,
     extra_overrides: Sequence[str],
     project_root: Path,
-) -> Tuple[str, nn.Module, Optional[Dict[str, Any]], Optional[str]]:
-    """Parse ``ckpt_path`` or ``experiment::ckpt_path`` into ``(label, model, dm_hparams, cfg_proto)``."""
+) -> Tuple[str, nn.Module, Optional[Dict[str, Any]], Optional[str], Path]:
+    """Parse ``ckpt_path`` or ``experiment::ckpt_path`` into ``(label, model, dm_hparams, cfg_proto, resolved_path)``."""
     if "::" in spec:
         exp_name, ckpt_path = spec.split("::", 1)
+        resolved = resolve_ckpt_path(ckpt_path, project_root)
     else:
-        exp_name, ckpt_path = default_experiment, spec
+        resolved = resolve_ckpt_path(spec, project_root)
+        exp_name = _infer_experiment_from_ckpt(resolved, default_experiment)
     model, ckpt_dm_hparams, cfg_split_protocol = _load_lightning_ckpt_model(
-        exp_name, ckpt_path, extra_overrides, project_root
+        exp_name, str(resolved), extra_overrides, project_root
     )
-    return exp_name, model, ckpt_dm_hparams, cfg_split_protocol
+    return exp_name, model, ckpt_dm_hparams, cfg_split_protocol, resolved
 
 
 def main() -> None:
@@ -837,6 +1308,12 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--output-json", type=str, required=True)
+    parser.add_argument(
+        "--save-calibration-npz",
+        type=str,
+        default=None,
+        help="Optional .npz path saving per-frame visual & WiFi calibration arrays.",
+    )
     args = parser.parse_args()
 
     # Fail fast when --strict-r1 is requested without directory or required R1 MAT files (P2-1)
@@ -856,14 +1333,22 @@ def main() -> None:
     data_dir = args.data_dir
     trainidx, testidx = load_split_indices(os.path.join(data_dir, args.index_file))
     allowed_history_indices: Optional[List[int]] = None
+    min_guard_gap_sec: Optional[int] = None
     if args.split_protocol == "legacy_swap":
         if args.split == "val":
             raise ValueError("legacy_swap has no separate val split.")
         split_idx = testidx
+        min_guard_gap_sec = compute_min_guard_gap_sec(split_idx.tolist(), trainidx.tolist())
     else:
-        _, va_idx, te_idx = get_protocol_b_splits()
+        tr_idx, va_idx, te_idx = get_protocol_b_splits()
         guard_idx = blocks_to_indices(PROTOCOL_B_GUARD_BLOCKS)
         split_idx = va_idx if args.split == "val" else te_idx
+        other_idx = (
+            np.concatenate([tr_idx, te_idx])
+            if args.split == "val"
+            else np.concatenate([tr_idx, va_idx])
+        )
+        min_guard_gap_sec = compute_min_guard_gap_sec(split_idx.tolist(), other_idx.tolist())
         # Strictly exclude train and the opposite eval split from freeze_lag30 history.
         allowed_history_indices = sorted(
             set(int(i) for i in split_idx.tolist()) | set(int(i) for i in guard_idx.tolist())
@@ -919,6 +1404,7 @@ def main() -> None:
     loaded_lenet: Optional[nn.Module] = None
     loaded_resnets: Optional[nn.ModuleList] = None
 
+    ckpt_sha256: Dict[str, str] = {}
     ckpt_specs = [
         ("B1_hdanet", args.b1_ckpt, "proto_b_hdanet"),
         ("B2_matched_nowifi", args.b2_ckpt, "proto_b_matched_nowifi"),
@@ -928,12 +1414,13 @@ def main() -> None:
     for label, spec, default_exp in ckpt_specs:
         if not spec:
             continue
-        _, mod, ckpt_dm_hparams, cfg_split_protocol = _load_model_spec(
+        _, mod, ckpt_dm_hparams, cfg_split_protocol, resolved_ckpt = _load_model_spec(
             spec,
             default_experiment=default_exp,
             extra_overrides=args.override,
             project_root=project_root,
         )
+        ckpt_sha256[label] = compute_file_sha256(resolved_ckpt)
         validate_checkpoint_eval_contract(
             model_name=label,
             model=mod,
@@ -1010,9 +1497,12 @@ def main() -> None:
         frame_indices=split_idx.tolist(),
         full_video_clean=full_video_clean,
         allowed_history_indices=allowed_history_indices,
+        save_calibration_npz=args.save_calibration_npz,
         meta={
             "split_protocol": args.split_protocol,
             "split": args.split,
+            "min_guard_gap_sec": min_guard_gap_sec,
+            "checkpoint_sha256": ckpt_sha256,
             "wifi_file": args.wifi_file,
             "r1_wifi_dir": args.r1_wifi_dir,
         },

@@ -258,6 +258,45 @@ def _apply_gauss_noise_frame(
     return torch.clamp(frame_rgb + noise, 0.0, 1.0)
 
 
+def _validate_wifi_corruption_params(
+    wifi_scale_min: float,
+    wifi_scale_max: float,
+    wifi_spatial_mask_prob: float,
+) -> Tuple[float, float, float]:
+    """Validate configurable synthetic WiFi degradation bounds."""
+    s_min = float(wifi_scale_min)
+    s_max = float(wifi_scale_max)
+    mask_prob = float(wifi_spatial_mask_prob)
+    if not (0.0 < s_min <= s_max):
+        raise ValueError(
+            f"Expected 0 < wifi_scale_min <= wifi_scale_max, got ({s_min}, {s_max})."
+        )
+    if not (0.0 <= mask_prob <= 1.0):
+        raise ValueError(
+            f"Expected 0 <= wifi_spatial_mask_prob <= 1, got {mask_prob}."
+        )
+    return s_min, s_max, mask_prob
+
+
+def _apply_wifi_spatial_mask_sample(
+    w_map: torch.Tensor,
+    gen: torch.Generator,
+    area_min: float = 0.15,
+    area_max: float = 0.55,
+) -> torch.Tensor:
+    """Zero a random rectangular sub-block of one WiFi map to simulate missing sniffer coverage."""
+    _, height, width = w_map.shape
+    area_frac = _rand_uniform_scalar(area_min, area_max, gen)
+    rect_h, rect_w = _compute_rect_hw(height, width, area_frac, gen=gen)
+    if rect_h <= 0 or rect_w <= 0:
+        return w_map
+    top = _randint_scalar(0, height - rect_h + 1, gen)
+    left = _randint_scalar(0, width - rect_w + 1, gen)
+    out = w_map.clone()
+    out[:, top : top + rect_h, left : left + rect_w] = 0.0
+    return out
+
+
 def _apply_wifi_synth_degrade_sample(
     w_map: torch.Tensor,
     gen: torch.Generator,
@@ -284,6 +323,43 @@ def _apply_wifi_synth_degrade_sample(
     return torch.clamp(degraded + pos_noise, min=0.0)
 
 
+def apply_seen_wifi_corruption(
+    w_map: torch.Tensor,
+    gen: torch.Generator,
+    *,
+    wifi_scale_min: float = 0.25,
+    wifi_scale_max: float = 0.85,
+    wifi_spatial_mask_prob: float = 0.0,
+    noise_scale_min: float = 0.02,
+    noise_scale_max: float = 0.15,
+    spatial_mask_area_range: Tuple[float, float] = (0.15, 0.55),
+) -> torch.Tensor:
+    """Apply SEEN-only synthetic WiFi corruption to a single ``(C, H, W)`` map.
+
+    When ``wifi_spatial_mask_prob == 0.0`` (default), no additional RNG draws occur,
+    preserving bit-exact parity with the baseline attenuation-only transform.
+    """
+    s_min, s_max, mask_prob = _validate_wifi_corruption_params(
+        wifi_scale_min, wifi_scale_max, wifi_spatial_mask_prob
+    )
+    out = _apply_wifi_synth_degrade_sample(
+        w_map,
+        gen,
+        scale_min=s_min,
+        scale_max=s_max,
+        noise_scale_min=noise_scale_min,
+        noise_scale_max=noise_scale_max,
+    )
+    if mask_prob > 0.0 and _rand_uniform_scalar(0.0, 1.0, gen) < mask_prob:
+        out = _apply_wifi_spatial_mask_sample(
+            out,
+            gen,
+            area_min=float(spatial_mask_area_range[0]),
+            area_max=float(spatial_mask_area_range[1]),
+        )
+    return out
+
+
 def apply_train_corruption(
     wifi: torch.Tensor,
     video: torch.Tensor,
@@ -295,7 +371,10 @@ def apply_train_corruption(
     seed: Optional[int] = None,
     cutout_area_range: Tuple[float, float] = (0.20, 0.65),
     noise_std_range: Tuple[float, float] = (0.10, 0.35),
-    wifi_scale_range: Tuple[float, float] = (0.25, 0.85),
+    wifi_scale_range: Optional[Tuple[float, float]] = None,
+    wifi_scale_min: float = 0.25,
+    wifi_scale_max: float = 0.85,
+    wifi_spatial_mask_prob: float = 0.0,
     return_metadata: bool = False,
 ) -> Union[
     Tuple[torch.Tensor, torch.Tensor],
@@ -308,6 +387,14 @@ def apply_train_corruption(
     """
     assert set(SEEN_TRAIN_VISUAL_OPS).issubset(SEEN_TRAIN_CORRUPTION_NAMES)
     assert "wifi_synth_degrade" in SEEN_TRAIN_CORRUPTION_NAMES
+
+    if wifi_scale_range is not None:
+        eff_wifi_scale_min, eff_wifi_scale_max = float(wifi_scale_range[0]), float(wifi_scale_range[1])
+    else:
+        eff_wifi_scale_min, eff_wifi_scale_max = float(wifi_scale_min), float(wifi_scale_max)
+    eff_wifi_scale_min, eff_wifi_scale_max, eff_mask_prob = _validate_wifi_corruption_params(
+        eff_wifi_scale_min, eff_wifi_scale_max, wifi_spatial_mask_prob
+    )
 
     batch_size = int(wifi.shape[0])
     # Short-circuit without advancing any RNG when both corruption probabilities are zero.
@@ -376,11 +463,12 @@ def apply_train_corruption(
 
         # 2) WiFi branch (independent of visual branch)
         if _rand_uniform_scalar(0.0, 1.0, gen) < wifi_corrupt_prob:
-            wifi_out[b] = _apply_wifi_synth_degrade_sample(
+            wifi_out[b] = apply_seen_wifi_corruption(
                 wifi_out[b],
                 gen,
-                scale_min=wifi_scale_range[0],
-                scale_max=wifi_scale_range[1],
+                wifi_scale_min=eff_wifi_scale_min,
+                wifi_scale_max=eff_wifi_scale_max,
+                wifi_spatial_mask_prob=eff_mask_prob,
             )
             wifi_corrupted.append(True)
         else:
@@ -407,6 +495,9 @@ def apply_val_seen_corruption(
     seed: int = 20261221,
     corrupt_prob: float = 0.5,
     wifi_corrupt_prob: float = 0.25,
+    wifi_scale_min: float = 0.25,
+    wifi_scale_max: float = 0.85,
+    wifi_spatial_mask_prob: float = 0.0,
     norm_mode: str = DEFAULT_VIDEO_NORM_MODE,
     generator: Optional[torch.Generator] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -417,6 +508,9 @@ def apply_val_seen_corruption(
         video,
         corrupt_prob=corrupt_prob,
         wifi_corrupt_prob=wifi_corrupt_prob,
+        wifi_scale_min=wifi_scale_min,
+        wifi_scale_max=wifi_scale_max,
+        wifi_spatial_mask_prob=wifi_spatial_mask_prob,
         norm_mode=norm_mode,
         generator=gen,
         return_metadata=False,
@@ -806,6 +900,7 @@ __all__ = [
     "UNSEEN_TEST_CORRUPTION_NAMES",
     "VALID_NORM_MODES",
     "apply_cutout_fixed",
+    "apply_seen_wifi_corruption",
     "apply_test_visual_regime",
     "apply_train_corruption",
     "apply_unseen_blackout",
