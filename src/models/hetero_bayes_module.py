@@ -331,12 +331,65 @@ class HeteroBayesLitModule(LightningModule):
         self._sanitize_checkpoint_hparams()
         self._maybe_fit_cue_stats()
 
+    def extract_r1_net_config(self) -> Optional[Dict[str, Any]]:
+        """Return plain-Python effective network config for weights_only=True checkpoint recovery."""
+        net = self.net
+        if net is None:
+            return None
+        cls_name = net.__class__.__name__
+        if cls_name not in ("HeteroBayesFusionNet", "DetGateFusionNet"):
+            return None
+        cfg: Dict[str, Any] = {
+            "net_class": str(cls_name),
+            "fusion_video_scheme": int(getattr(net, "fusion_video_scheme", 3)),
+            "video_list": [int(c) for c in list(getattr(net, "video_list", [3, 5, 4, 2, 1]))],
+            "output_size": int(getattr(net, "output_size", 5)),
+        }
+        bool_keys = (
+            "use_quality_cues",
+            "use_vis_quality_cues",
+            "use_wifi_quality_cues",
+            "use_wifi_energy_deficit_cue",
+            "use_alpha_calib",
+            "scale_wifi_var_by_alpha",
+        )
+        str_keys = ("gain_mode", "video_norm_mode")
+        float_keys = (
+            "lambda_alpha",
+            "alpha_min",
+            "alpha_max",
+            "equal_ridge_weight",
+            "eps_alpha",
+            "log_var_min",
+            "log_var_max",
+            "cue_eps",
+        )
+        int_keys = ("hidden_dim", "wifi_proj_dim")
+        for k in bool_keys:
+            if hasattr(net, k):
+                cfg[k] = bool(getattr(net, k))
+        for k in str_keys:
+            if hasattr(net, k):
+                cfg[k] = str(getattr(net, k))
+        for k in float_keys:
+            if hasattr(net, k):
+                cfg[k] = float(getattr(net, k))
+        for k in int_keys:
+            if hasattr(net, k):
+                cfg[k] = int(getattr(net, k))
+        if hasattr(net, "video_norm_mode"):
+            cfg["rgb_norm_mode"] = str(getattr(net, "video_norm_mode"))
+        return _to_plain_python(cfg)
+
     def on_save_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
-        """Strip OmegaConf ListConfig/DictConfig so checkpoints load under weights_only=True."""
+        """Strip OmegaConf containers and embed plain-Python ``r1_net_config`` for safe recovery."""
         self._sanitize_checkpoint_hparams()
         for key in ("hyper_parameters", "datamodule_hyper_parameters", "lr_schedulers"):
             if key in checkpoint:
                 checkpoint[key] = _to_plain_python(checkpoint[key])
+        r1_net_cfg = self.extract_r1_net_config()
+        if r1_net_cfg is not None:
+            checkpoint["r1_net_config"] = r1_net_cfg
 
     def training_step(self, batch: Tuple[Any, Any], batch_idx: int) -> torch.Tensor:
         (wifi, video), targets = batch

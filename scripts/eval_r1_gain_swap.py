@@ -38,11 +38,11 @@ from scripts.eval_r1_degradation_grid import (
     DEFAULT_GRID_WIFI_REGIMES,
     R1_WIFI_FILENAMES,
     _deterministic_seed,
-    _load_model_spec,
+    _load_model_spec_with_meta,
     compute_file_sha256,
     compute_indices_sha256,
     compute_min_guard_gap_sec,
-    get_git_provenance,
+    get_git_provenance_info,
     resolve_device,
     resolve_single_cam_v3_slot,
     validate_checkpoint_eval_contract,
@@ -110,8 +110,8 @@ def _compute_rule_metrics(
     u_val = float(m["unseen_mae"])
     s_val = float(m["sum_zone_mae"])
     t_val = float(m["total_mae"])
-    blind_cancel_pct = float(100.0 * (d_val - u_val) / max(d_val, 1e-12))
-    scene_cancel_pct = float(100.0 * (s_val - t_val) / max(s_val, 1e-12))
+    blind_cancel_pct = float(100.0 * (d_val - u_val) / d_val) if d_val > 0.0 else 0.0
+    scene_cancel_pct = float(100.0 * (s_val - t_val) / s_val) if s_val > 0.0 else 0.0
 
     alpha_1d = np.asarray(alpha_t, dtype=np.float64).reshape(-1)
     low_hit = np.abs(alpha_1d - float(alpha_min)) <= bound_tol
@@ -128,8 +128,9 @@ def _compute_rule_metrics(
         "S5": float(m["s5_mae"]),
         "U": u_val,
         "D": d_val,
-        "cancel_pct": blind_cancel_pct,
+        "cancel_pct": scene_cancel_pct,
         "scene_cancel_pct": scene_cancel_pct,
+        "blind_cancel_pct": blind_cancel_pct,
         "alpha_mean": float(np.mean(alpha_1d)),
         "alpha_std": float(np.std(alpha_1d)),
         "alpha_low_hit_rate": float(np.mean(low_hit)),
@@ -147,7 +148,7 @@ def _extract_hb_heads(
     device: torch.device,
     batch_size: int,
 ) -> Dict[str, torch.Tensor]:
-    """Run ONE forward pass of frozen HeteroBayes heads returning CPU tensors."""
+    """Run ONE forward pass of frozen HeteroBayes heads, keeping tensors on inference ``device``."""
     lv_min = float(getattr(net, "log_var_min", -4.0))
     lv_max = float(getattr(net, "log_var_max", 6.0))
     n = int(wifi_cpu.shape[0])
@@ -160,10 +161,10 @@ def _extract_hb_heads(
         mu_v, raw_s_v, mu_w, raw_s_w = net._encode_heads((w_b, v_b))
         lv_v = torch.clamp(raw_s_v, min=lv_min, max=lv_max)
         lv_w = torch.clamp(raw_s_w, min=lv_min, max=lv_max)
-        mu_v_l.append(mu_v.detach().cpu())
-        lv_v_l.append(lv_v.detach().cpu())
-        mu_w_l.append(mu_w.detach().cpu())
-        lv_w_l.append(lv_w.detach().cpu())
+        mu_v_l.append(mu_v.detach())
+        lv_v_l.append(lv_v.detach())
+        mu_w_l.append(mu_w.detach())
+        lv_w_l.append(lv_w.detach())
     return {
         "mu_v": torch.cat(mu_v_l, dim=0),
         "log_var_v": torch.cat(lv_v_l, dim=0),
@@ -181,7 +182,7 @@ def _extract_detgate_heads(
     device: torch.device,
     batch_size: int,
 ) -> Dict[str, torch.Tensor]:
-    """Run ONE forward pass of frozen DetGate heads returning CPU tensors."""
+    """Run ONE forward pass of frozen DetGate heads, keeping tensors on inference ``device``."""
     n = int(wifi_cpu.shape[0])
     mu_v_l, g_v_l, mu_w_l = [], [], []
     visible_zone_indices = list(net.visible_zone_indices)
@@ -196,9 +197,9 @@ def _extract_detgate_heads(
             for k, z in enumerate(visible_zone_indices)
         ]
         g_v = torch.stack(g_cols, dim=1) if g_cols else mu_w.new_empty((end - start, 0))
-        mu_v_l.append(mu_v.detach().cpu())
-        g_v_l.append(g_v.detach().cpu())
-        mu_w_l.append(mu_w.detach().cpu())
+        mu_v_l.append(mu_v.detach())
+        g_v_l.append(g_v.detach())
+        mu_w_l.append(mu_w.detach())
     return {
         "mu_v": torch.cat(mu_v_l, dim=0),
         "vis_weights": torch.cat(g_v_l, dim=0),
@@ -391,7 +392,7 @@ def _aggregate_summary(
     """Aggregate clean, V3_grid_mean, AllCam_grid_mean, and mean metrics per rule."""
     scalar_keys = (
         "S", "T", "S3", "S4", "S5", "U", "D",
-        "cancel_pct", "scene_cancel_pct",
+        "cancel_pct", "scene_cancel_pct", "blind_cancel_pct",
         "alpha_mean", "alpha_low_hit_rate", "alpha_high_hit_rate", "alpha_bound_hit_rate",
     )
     summary: Dict[str, Dict[str, Any]] = {}
@@ -431,13 +432,13 @@ def format_markdown_report(report: Dict[str, Any]) -> str:
         f"- **Split**: `{meta.get('split_protocol')}` / `{meta.get('split')}` (`N={meta.get('num_samples')}`, `min_guard_gap_sec={meta.get('min_guard_gap_sec')}`)",
         f"- **Active cameras**: `{meta.get('active_cameras')}` -> zone indices `{meta.get('active_zone_indices')}`",
         f"- **Gain params**: `lambda_alpha={meta.get('lambda_alpha')}`, `alpha=[{meta.get('alpha_min')}, {meta.get('alpha_max')}]`, `equal_ridge_weight={meta.get('equal_ridge_weight')}`, `eps_alpha={meta.get('eps_alpha')}`",
-        f"- **GT identity verified**: `{meta.get('gt_identity_verified')}` | **Git HEAD**: `{str(meta.get('code_git_head', 'unknown'))[:10]}` (dirty=`{meta.get('code_git_dirty')}`)",
+        f"- **GT identity verified**: `{meta.get('gt_identity_verified')}` | **Git HEAD**: `{str(meta.get('code_git_head', 'unknown'))[:10]}` (dirty=`{meta.get('code_git_dirty')}`, verified=`{meta.get('code_git_verified')}`)",
         f"- **Split SHA256**: `{str(meta.get('split_indices_sha256', ''))[:16]}...`",
         "",
         "## Summary (Grid Means & Clean Cell)",
         "",
-        "| Rule | V3_grid_mean | AllCam_grid_mean | Clean S | Clean T | Clean S3 | Clean S4 | Clean S5 | Clean U | Clean D | Cancel% | alpha_mean | bound_hit% |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Rule | V3_grid_mean | AllCam_grid_mean | Clean S | Clean T | Clean S3 | Clean S4 | Clean S5 | Clean U | Clean D | Cancel% | BlindCancel% | alpha_mean | bound_hit% |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
     def _fmt(v: Any, digits: int = 3) -> str:
@@ -448,7 +449,7 @@ def format_markdown_report(report: Dict[str, Any]) -> str:
         lines.append(
             f"| `{rule}` | {_fmt(s.get('V3_grid_mean'))} | {_fmt(s.get('AllCam_grid_mean'))} "
             f"| {_fmt(s.get('S'))} | {_fmt(s.get('T'))} | {_fmt(s.get('S3'))} | {_fmt(s.get('S4'))} | {_fmt(s.get('S5'))} "
-            f"| {_fmt(s.get('U'))} | {_fmt(s.get('D'))} | {_fmt(s.get('cancel_pct'), 2)}% "
+            f"| {_fmt(s.get('U'))} | {_fmt(s.get('D'))} | {_fmt(s.get('cancel_pct'), 2)}% | {_fmt(s.get('blind_cancel_pct'), 2)}% "
             f"| {_fmt(s.get('grid_mean_alpha_mean'))} | {_fmt(bound_pct, 2)}% |"
         )
     lines.append("")
@@ -491,11 +492,40 @@ def run_gain_swap_evaluation(
     if dg_net is not None:
         dg_net = dg_net.to(eval_device).eval()
 
-    eff_lambda = float(getattr(hb_net, "lambda_alpha", 10.0) if lambda_alpha is None else lambda_alpha)
-    eff_alpha_min = float(getattr(hb_net, "alpha_min", 0.3) if alpha_min is None else alpha_min)
-    eff_alpha_max = float(getattr(hb_net, "alpha_max", 3.0) if alpha_max is None else alpha_max)
-    eff_lv_min = float(getattr(hb_net, "log_var_min", -4.0))
-    eff_lv_max = float(getattr(hb_net, "log_var_max", 6.0))
+    ckpt_gain_params: Dict[str, Any] = {
+        "lambda_alpha": float(getattr(hb_net, "lambda_alpha", 10.0)),
+        "alpha_min": float(getattr(hb_net, "alpha_min", 0.3)),
+        "alpha_max": float(getattr(hb_net, "alpha_max", 3.0)),
+        "gain_mode": str(getattr(hb_net, "gain_mode", "precision_ridge")),
+        "scale_wifi_var_by_alpha": bool(getattr(hb_net, "scale_wifi_var_by_alpha", False)),
+        "use_alpha_calib": bool(getattr(hb_net, "use_alpha_calib", True)),
+        "equal_ridge_weight": float(getattr(hb_net, "equal_ridge_weight", 0.25)),
+        "eps_alpha": float(getattr(hb_net, "eps_alpha", 1.0)),
+        "log_var_min": float(getattr(hb_net, "log_var_min", -4.0)),
+        "log_var_max": float(getattr(hb_net, "log_var_max", 6.0)),
+    }
+    cli_gain_overrides: Dict[str, Any] = {}
+    if lambda_alpha is not None:
+        cli_gain_overrides["lambda_alpha"] = float(lambda_alpha)
+    if alpha_min is not None:
+        cli_gain_overrides["alpha_min"] = float(alpha_min)
+    if alpha_max is not None:
+        cli_gain_overrides["alpha_max"] = float(alpha_max)
+
+    eff_lambda = float(ckpt_gain_params["lambda_alpha"] if lambda_alpha is None else lambda_alpha)
+    eff_alpha_min = float(ckpt_gain_params["alpha_min"] if alpha_min is None else alpha_min)
+    eff_alpha_max = float(ckpt_gain_params["alpha_max"] if alpha_max is None else alpha_max)
+    eff_lv_min = float(ckpt_gain_params["log_var_min"])
+    eff_lv_max = float(ckpt_gain_params["log_var_max"])
+    eval_gain_params: Dict[str, Any] = {
+        "lambda_alpha": eff_lambda,
+        "alpha_min": eff_alpha_min,
+        "alpha_max": eff_alpha_max,
+        "equal_ridge_weight": float(equal_ridge_weight),
+        "eps_alpha": float(eps_alpha),
+        "log_var_min": eff_lv_min,
+        "log_var_max": eff_lv_max,
+    }
     output_size = int(getattr(hb_net, "output_size", 5))
     visible_zone_indices = list(hb_net.visible_zone_indices)
 
@@ -518,7 +548,7 @@ def run_gain_swap_evaluation(
         else list(range(int(len(targets_np))))
     )
     project_root = Path(__file__).resolve().parents[1]
-    git_head, git_dirty = get_git_provenance(project_root)
+    git_head, git_dirty, git_verified = get_git_provenance_info(project_root)
 
     rules = list(HB_GAIN_SWAP_RULES) + (list(DETGATE_GAIN_SWAP_RULES) if dg_net is not None else [])
     base_meta: Dict[str, Any] = {
@@ -533,13 +563,17 @@ def run_gain_swap_evaluation(
         "min_guard_gap_sec": None,
         "checkpoint_sha256": {},
         "code_git_head": git_head,
-        "code_git_dirty": bool(git_dirty),
+        "code_git_dirty": git_dirty,
+        "code_git_verified": bool(git_verified),
         "num_samples": int(len(targets_np)),
         "lambda_alpha": eff_lambda,
         "alpha_min": eff_alpha_min,
         "alpha_max": eff_alpha_max,
         "equal_ridge_weight": float(equal_ridge_weight),
         "eps_alpha": float(eps_alpha),
+        "checkpoint_gain_params": ckpt_gain_params,
+        "eval_gain_params": eval_gain_params,
+        "cli_gain_overrides": cli_gain_overrides,
         "rules": rules,
         "wifi_regimes_evaluated": [w for w in grid_wifi_regimes if w in wifi_by_regime],
         "visual_regimes_evaluated": list(grid_visual_regimes),
@@ -614,12 +648,12 @@ def run_gain_swap_evaluation(
 
                     head_cache[cache_key] = {
                         r_name: _compute_rule_metrics(
-                            preds=preds_t.numpy(),
+                            preds=preds_t.detach().cpu().numpy(),
                             targets=targets_np,
                             gt_total_raw=gt_total_np,
                             video_list=video_list,
                             fusion_video_scheme=fusion_video_scheme,
-                            alpha_t=alpha_t.numpy(),
+                            alpha_t=alpha_t.detach().cpu().numpy(),
                             alpha_min=eff_alpha_min,
                             alpha_max=eff_alpha_max,
                         )
@@ -737,7 +771,9 @@ def main() -> None:
                 raise FileNotFoundError(f"Missing required R1 WiFi file: {fpath}")
 
     ckpt_sha256: Dict[str, str] = {}
-    hb_exp, hb_model, hb_dm_hp, hb_cfg_proto, hb_path = _load_model_spec(
+    net_config_source: Dict[str, str] = {}
+    effective_net_config: Dict[str, Dict[str, Any]] = {}
+    hb_exp, hb_model, hb_dm_hp, hb_cfg_proto, hb_path, hb_cfg_info = _load_model_spec_with_meta(
         args.heterobayes_ckpt,
         default_experiment="proto_b_r1_hetero_bayes",
         extra_overrides=args.override,
@@ -753,10 +789,12 @@ def main() -> None:
         cfg_split_protocol=hb_cfg_proto,
     )
     ckpt_sha256["HeteroBayes"] = compute_file_sha256(hb_path)
+    net_config_source["HeteroBayes"] = str(hb_cfg_info["net_config_source"])
+    effective_net_config["HeteroBayes"] = dict(hb_cfg_info["effective_net_config"])
 
     dg_model: Optional[nn.Module] = None
     if args.detgate_ckpt:
-        _, dg_model, dg_dm_hp, dg_cfg_proto, dg_path = _load_model_spec(
+        _, dg_model, dg_dm_hp, dg_cfg_proto, dg_path, dg_cfg_info = _load_model_spec_with_meta(
             args.detgate_ckpt,
             default_experiment="proto_b_r1_det_gate",
             extra_overrides=args.override,
@@ -772,6 +810,8 @@ def main() -> None:
             cfg_split_protocol=dg_cfg_proto,
         )
         ckpt_sha256["DetGate"] = compute_file_sha256(dg_path)
+        net_config_source["DetGate"] = str(dg_cfg_info["net_config_source"])
+        effective_net_config["DetGate"] = dict(dg_cfg_info["effective_net_config"])
 
     report = run_gain_swap_evaluation(
         hb_model=hb_model,
@@ -797,6 +837,8 @@ def main() -> None:
             "split": args.split,
             "min_guard_gap_sec": min_guard_gap_sec,
             "checkpoint_sha256": ckpt_sha256,
+            "net_config_source": net_config_source,
+            "effective_net_config": effective_net_config,
             "heterobayes_experiment": hb_exp,
             "wifi_file": args.wifi_file,
             "r1_wifi_dir": args.r1_wifi_dir,

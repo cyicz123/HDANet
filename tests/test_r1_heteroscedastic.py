@@ -1616,3 +1616,420 @@ def test_v2_hydra_configs_compose_and_weights_only_roundtrip(tmp_path: Path) -> 
         )
         trainer2.fit(lit, datamodule=dm, ckpt_path=last_p)
         assert "val/mixed_sum_mae" in trainer2.callback_metrics
+
+
+# ---------------------------------------------------------------------------
+# 10. Codex R1 review regression tests (P0-1, P1-1, P1-2, P1-3, P2-1)
+# ---------------------------------------------------------------------------
+def test_codex_r1_p0_1_gain_swap_cancel_pct_semantics() -> None:
+    """cancel_pct MUST equal scene-level 100*(1 - T/S); blind_cancel_pct holds 100*(D - U)/D."""
+    from scripts.eval_r1_gain_swap import _compute_rule_metrics, format_markdown_report
+
+    preds = np.array([[1.0, 1.0, 0.0, 0.0, 0.0]], dtype=np.float64)
+    targets = np.array([[0.0, 0.0, 2.0, 0.0, 0.0]], dtype=np.float64)
+    gt_total_raw = np.array([2.0], dtype=np.float64)
+    m = _compute_rule_metrics(
+        preds=preds,
+        targets=targets,
+        gt_total_raw=gt_total_raw,
+        video_list=[3, 5, 4, 2, 1],
+        fusion_video_scheme=3,
+        alpha_t=np.array([[1.0]]),
+        alpha_min=0.85,
+        alpha_max=2.5,
+    )
+    assert math.isclose(m["S"], 4.0, abs_tol=1e-9)
+    assert math.isclose(m["T"], 0.0, abs_tol=1e-9)
+    assert math.isclose(m["U"], 2.0, abs_tol=1e-9)
+    assert math.isclose(m["D"], 2.0, abs_tol=1e-9)
+    assert math.isclose(m["cancel_pct"], 100.0, abs_tol=1e-9)
+    assert math.isclose(m["scene_cancel_pct"], 100.0, abs_tol=1e-9)
+    assert math.isclose(m["blind_cancel_pct"], 0.0, abs_tol=1e-9)
+
+    fake_report = {
+        "meta": {
+            "split_protocol": "contiguous_guard",
+            "split": "test",
+            "num_samples": 1,
+            "min_guard_gap_sec": 77,
+            "active_cameras": [3, 5, 4],
+            "active_zone_indices": [2, 4, 3],
+            "lambda_alpha": 50.0,
+            "alpha_min": 0.85,
+            "alpha_max": 2.5,
+            "equal_ridge_weight": 0.25,
+            "eps_alpha": 1.0,
+            "gt_identity_verified": True,
+            "code_git_head": "deadbeef00",
+            "code_git_dirty": False,
+            "code_git_verified": True,
+            "split_indices_sha256": "a" * 64,
+        },
+        "summary": {
+            "identity": {
+                **m,
+                "V3_grid_mean": 4.0,
+                "AllCam_grid_mean": 4.0,
+                "grid_mean_alpha_mean": 1.0,
+                "grid_mean_alpha_bound_hit_rate": 0.0,
+            }
+        },
+    }
+    md = format_markdown_report(fake_report)
+    assert "| Cancel% | BlindCancel% |" in md
+    assert "| 100.00% | 0.00% |" in md
+
+
+def test_codex_r1_p1_1_checkpoint_net_config_recovery(tmp_path: Path) -> None:
+    """Test 3-tier recovery: embedded r1_net_config, sibling .hydra/config.yaml, and fallback."""
+    import yaml
+    from hydra import compose, initialize_config_dir
+    from hydra.core.global_hydra import GlobalHydra
+    from omegaconf import open_dict
+    import hydra
+
+    from scripts.eval_r1_degradation_grid import _load_model_spec_with_meta
+    from scripts.eval_r1_gain_swap import _evaluate_hb_rules, _extract_hb_heads
+
+    wifi_ckpt, video_ckpts = _write_fake_proto_b_ckpts(tmp_path / "ckpts")
+    wifi_cfg, video_cfg, fusion_cfg = _make_cfgs(wifi_ckpt, video_ckpts, scheme=3)
+    wifi_all = _make_synthetic_wifi(batch=4, seed=71)
+    video_all = _make_textured_rgb(batch=4, num_cams=3)
+    labels_all = torch.randint(0, 8, (4, 5)).float()
+
+    # Sub-case A: Legacy 2fb90f58-style Iter 1C checkpoint (NO r1_net_config) + sibling .hydra/config.yaml
+    run_dir = tmp_path / "legacy_iter1c_run"
+    ckpt_dir = run_dir / "checkpoints"
+    hydra_dir = run_dir / ".hydra"
+    ckpt_dir.mkdir(parents=True)
+    hydra_dir.mkdir(parents=True)
+
+    hb_iter1c = HeteroBayesFusionNet(
+        wifi_cfg, video_cfg, fusion_cfg,
+        lambda_alpha=50.0, alpha_min=0.85, alpha_max=3.0, log_var_max=8.0,
+    ).eval()
+    hb_lit = HeteroBayesLitModule(hb_iter1c, optimizer=lambda params: torch.optim.AdamW(params, lr=1e-3))
+    legacy_ckpt_path = ckpt_dir / "epoch_093.ckpt"
+    torch.save(
+        {
+            "state_dict": hb_lit.state_dict(),
+            "datamodule_hyper_parameters": {"split_protocol": "contiguous_guard"},
+        },
+        legacy_ckpt_path,
+    )
+    (hydra_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "model": {
+                    "net": {
+                        "_target_": "src.models.components.heteroscedastic_fusion.HeteroBayesFusionNet",
+                        "lambda_alpha": 50.0,
+                        "alpha_min": 0.85,
+                        "alpha_max": 3.0,
+                        "log_var_max": 8.0,
+                        "wifi_config": {"pretrained_path": "${paths.root_dir}/unused.pth"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    _, mod_rec, _, _, _, info_rec = _load_model_spec_with_meta(
+        str(legacy_ckpt_path),
+        default_experiment="proto_b_r1_hetero_bayes",
+        extra_overrides=[
+            f"model.net.wifi_config.pretrained_path={wifi_ckpt}",
+            f"model.net.video_config.pretrained_list=[{','.join(video_ckpts)}]",
+        ],
+        project_root=ROOT,
+    )
+    assert info_rec["net_config_source"] == "sibling_hydra_config"
+    assert math.isclose(mod_rec.net.lambda_alpha, 50.0)
+    assert math.isclose(mod_rec.net.alpha_min, 0.85)
+    assert math.isclose(mod_rec.net.alpha_max, 3.0)
+    assert math.isclose(mod_rec.net.log_var_max, 8.0)
+
+    # Confirm precision_ridge_raw_var matches direct forward under recovered 50/0.85/3.0/8.0
+    with torch.no_grad():
+        direct_out = mod_rec.net.forward_dict((wifi_all, video_all))
+        heads = _extract_hb_heads(mod_rec.net, wifi_all, video_all, device=torch.device("cpu"), batch_size=4)
+        rule_outs, _ = _evaluate_hb_rules(
+            heads,
+            visible_zone_indices=list(mod_rec.net.visible_zone_indices),
+            output_size=5,
+            log_var_min=mod_rec.net.log_var_min,
+            log_var_max=mod_rec.net.log_var_max,
+            lambda_alpha=mod_rec.net.lambda_alpha,
+            alpha_min=mod_rec.net.alpha_min,
+            alpha_max=mod_rec.net.alpha_max,
+            equal_ridge_weight=0.25,
+            eps_alpha=1.0,
+        )
+        assert float((rule_outs["precision_ridge_raw_var"][0] - direct_out["preds"]).abs().max().item()) < 1e-6
+
+    # Sub-case D: explicit CLI override wins over sibling .hydra/config.yaml
+    _, mod_ov, _, _, _, info_ov = _load_model_spec_with_meta(
+        str(legacy_ckpt_path),
+        default_experiment="proto_b_r1_hetero_bayes",
+        extra_overrides=[
+            f"model.net.wifi_config.pretrained_path={wifi_ckpt}",
+            f"model.net.video_config.pretrained_list=[{','.join(video_ckpts)}]",
+            "model.net.lambda_alpha=25.0",
+        ],
+        project_root=ROOT,
+    )
+    assert info_ov["net_config_source"] == "sibling_hydra_config"
+    assert math.isclose(mod_ov.net.lambda_alpha, 25.0)
+    assert math.isclose(mod_ov.net.alpha_min, 0.85)
+
+    # Sub-case C: orphan legacy checkpoint reports default_experiment_fallback
+    orphan_ckpt = tmp_path / "orphan_dir" / "orphan.ckpt"
+    orphan_ckpt.parent.mkdir()
+    torch.save({"state_dict": hb_lit.state_dict()}, orphan_ckpt)
+    _, _, _, _, _, info_orphan = _load_model_spec_with_meta(
+        str(orphan_ckpt),
+        default_experiment="proto_b_r1_hetero_bayes",
+        extra_overrides=[
+            f"model.net.wifi_config.pretrained_path={wifi_ckpt}",
+            f"model.net.video_config.pretrained_list=[{','.join(video_ckpts)}]",
+        ],
+        project_root=ROOT,
+    )
+    assert info_orphan["net_config_source"] == "default_experiment_fallback"
+
+    # Sub-case B: new proto_b_r1_det_gate_gain checkpoint loaded bare-path restores gain_mode!
+    GlobalHydra.instance().clear()
+    with initialize_config_dir(version_base="1.3", config_dir=str(ROOT / "configs")):
+        cfg = compose(config_name="train.yaml", overrides=["experiment=proto_b_r1_det_gate_gain"])
+    with open_dict(cfg):
+        cfg.paths.root_dir = str(ROOT)
+        cfg.model.net.wifi_config.pretrained_path = wifi_ckpt
+        cfg.model.net.video_config.pretrained_list = video_ckpts
+    dg_lit = hydra.utils.instantiate(cfg.model)
+
+    class _DM(L.LightningDataModule):
+        def __init__(self):
+            super().__init__()
+            self.save_hyperparameters(logger=False)
+
+        def train_dataloader(self):
+            return DataLoader(_PairDataset(wifi_all[:2], video_all[:2], labels_all[:2]), batch_size=2)
+
+        def val_dataloader(self):
+            return DataLoader(_PairDataset(wifi_all[2:], video_all[2:], labels_all[2:]), batch_size=2)
+
+    dg_ckpt_dir = tmp_path / "dg_gain_ckpts"
+    cb = ModelCheckpoint(dirpath=str(dg_ckpt_dir), filename="best", monitor="val/mixed_sum_mae", mode="min", save_top_k=1)
+    trainer = L.Trainer(
+        max_epochs=1, accelerator="cpu", devices=1, logger=False,
+        enable_progress_bar=False, enable_model_summary=False,
+        num_sanity_val_steps=0, callbacks=[cb],
+    )
+    trainer.fit(dg_lit, datamodule=_DM())
+    dg_best = cb.best_model_path
+    assert Path(dg_best).exists()
+
+    # Must load safely under weights_only=True and contain plain-Python r1_net_config
+    dg_raw = torch.load(dg_best, map_location="cpu", weights_only=True)
+    assert dg_raw["r1_net_config"]["net_class"] == "DetGateFusionNet"
+    assert dg_raw["r1_net_config"]["use_alpha_calib"] is True
+    assert dg_raw["r1_net_config"]["gain_mode"] == "equal_weight_ridge"
+    assert math.isclose(dg_raw["r1_net_config"]["lambda_alpha"], 50.0)
+
+    # Bare-path load with legacy default_experiment="proto_b_r1_det_gate" must recover gain_mode!
+    _, dg_reloaded, _, _, _, dg_info = _load_model_spec_with_meta(
+        dg_best,
+        default_experiment="proto_b_r1_det_gate",
+        extra_overrides=[
+            f"model.net.wifi_config.pretrained_path={wifi_ckpt}",
+            f"model.net.video_config.pretrained_list=[{','.join(video_ckpts)}]",
+        ],
+        project_root=ROOT,
+    )
+    assert dg_info["net_config_source"] == "checkpoint_r1_net_config"
+    assert dg_reloaded.net.use_alpha_calib is True
+    assert dg_reloaded.net.gain_mode == "equal_weight_ridge"
+    assert math.isclose(dg_reloaded.net.lambda_alpha, 50.0)
+    assert math.isclose(dg_reloaded.net.alpha_min, 0.85)
+    assert math.isclose(dg_reloaded.net.alpha_max, 2.5)
+
+
+def test_codex_r1_p1_2_gain_swap_on_device_exact_parity(tmp_path: Path) -> None:
+    """Heads & gain-swap rules stay on inference device so raw rule matches direct forward (<1e-6)."""
+    from scripts.eval_r1_gain_swap import _evaluate_hb_rules, _extract_hb_heads
+
+    wifi_ckpt, video_ckpts = _write_fake_proto_b_ckpts(tmp_path / "ckpts")
+    wifi_cfg, video_cfg, fusion_cfg = _make_cfgs(wifi_ckpt, video_ckpts, scheme=3)
+
+    gen = torch.Generator(device="cpu").manual_seed(92121)
+    wifi = torch.rand((17, 1, 140, 80), generator=gen, dtype=torch.float32) * 10.0
+    video = torch.rand((17, 9, 80, 160), generator=gen, dtype=torch.float32)
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+
+    for dev in devices:
+        hb = HeteroBayesFusionNet(
+            wifi_cfg, video_cfg, fusion_cfg,
+            lambda_alpha=10.0, alpha_min=0.3, alpha_max=3.0,
+        ).to(dev).eval()
+        with torch.no_grad():
+            direct = hb.forward_dict((wifi.to(dev), video.to(dev)))
+            heads = _extract_hb_heads(hb, wifi, video, device=dev, batch_size=17)
+            for k, t in heads.items():
+                assert t.device.type == dev.type, f"Expected {k} on {dev.type}, got {t.device.type}"
+            outs, alpha_prec = _evaluate_hb_rules(
+                heads,
+                visible_zone_indices=list(hb.visible_zone_indices),
+                output_size=5,
+                log_var_min=hb.log_var_min,
+                log_var_max=hb.log_var_max,
+                lambda_alpha=hb.lambda_alpha,
+                alpha_min=hb.alpha_min,
+                alpha_max=hb.alpha_max,
+                equal_ridge_weight=0.25,
+                eps_alpha=1.0,
+            )
+            preds_raw, alpha_raw = outs["precision_ridge_raw_var"]
+            assert preds_raw.device.type == dev.type
+            assert alpha_prec.device.type == dev.type
+            pred_diff = float((preds_raw - direct["preds"]).abs().max().item())
+            alpha_diff = float((alpha_raw - direct["alpha_t"]).abs().max().item())
+            assert pred_diff < 1e-6, f"device={dev}: pred_diff={pred_diff}"
+            assert alpha_diff < 1e-6, f"device={dev}: alpha_diff={alpha_diff}"
+
+
+def test_codex_r1_p1_3_backbone_checkpoint_sha256_b0_and_mixed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit --wifi-ckpt/--video-ckpts hashes are recorded for both B0-only and B0+fusion CLI runs."""
+    import h5py
+    import scipy.io as scio
+    from scripts import eval_r1_degradation_grid as eval_grid_mod
+    from scripts.eval_r1_degradation_grid import compute_file_sha256
+
+    wifi_ckpt, video_ckpts = _write_fake_proto_b_ckpts(tmp_path / "ckpts")
+    data_dir = tmp_path / "adca_tiny"
+    img_dir = data_dir / "imgdata"
+    img_dir.mkdir(parents=True)
+
+    # Create tiny valid legacy_swap dataset (2280 indices, small subset populated)
+    total_t = 2280
+    testidx = np.arange(100, 104, dtype=np.int64)
+    trainidx = np.asarray([i for i in range(total_t) if i not in set(testidx.tolist())], dtype=np.int64)
+    with h5py.File(data_dir / "trainidx15rand.mat", "w") as f:
+        # load_split_indices swaps raw_test -> trainidx, raw_train -> testidx
+        f.create_dataset("trainidx", data=testidx.reshape(1, -1))
+        f.create_dataset("testidx", data=trainidx.reshape(1, -1))
+
+    wifi_arr = np.zeros((140, 80, total_t), dtype=np.float32)  # transposed by load_wifi_array
+    wifi_arr[20:40, 10:30, testidx] = 0.2
+    with h5py.File(data_dir / "des_maps_wifi_fz15_sigma2_bs1_sw60.mat", "w") as f:
+        f.create_dataset("des_maps", data=wifi_arr)
+
+    gt = np.zeros((total_t, 6), dtype=np.float32)
+    gt[testidx, :5] = np.array(
+        [[1, 0, 2, 1, 0], [0, 1, 1, 0, 2], [2, 1, 0, 1, 1], [1, 1, 1, 1, 1]],
+        dtype=np.float32,
+    )
+    gt[:, 5] = gt[:, :5].sum(axis=1)
+    scio.savemat(str(data_dir / "gt_counts.mat"), {"gt_counts": gt})
+
+    for cam in (3, 4, 5):
+        v_tr = np.full((len(trainidx), 3, 80, 160), 0.2, dtype=np.float32)
+        v_te = np.full((len(testidx), 3, 80, 160), 0.4, dtype=np.float32)
+        torch.save(torch.from_numpy(v_tr), img_dir / f"crop_video{cam}_80x160_train.pt")
+        torch.save(torch.from_numpy(v_te), img_dir / f"crop_video{cam}_80x160_test.pt")
+
+    # Note intentionally out-of-order video-ckpts relative to [3, 5, 4, 2, 1]
+    v_args = [video_ckpts[2], video_ckpts[3], video_ckpts[4]]  # v3, v4, v5
+    expected_hashes = {
+        "B0_wifi": compute_file_sha256(wifi_ckpt),
+        "B0_video_v3": compute_file_sha256(video_ckpts[2]),
+        "B0_video_v4": compute_file_sha256(video_ckpts[3]),
+        "B0_video_v5": compute_file_sha256(video_ckpts[4]),
+    }
+
+    # 1) B0-only CLI run
+    out_b0 = tmp_path / "b0_only.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_r1_degradation_grid.py",
+            "--data-dir", str(data_dir),
+            "--split-protocol", "legacy_swap",
+            "--split", "test",
+            "--wifi-ckpt", wifi_ckpt,
+            "--video-ckpts", *v_args,
+            "--video-list", "3", "5", "4", "2", "1",
+            "--fusion-video-scheme", "3",
+            "--device", "cpu",
+            "--output-json", str(out_b0),
+        ],
+    )
+    eval_grid_mod.main()
+    rep_b0 = json.loads(out_b0.read_text(encoding="utf-8"))
+    for k, h in expected_hashes.items():
+        assert rep_b0["meta"]["checkpoint_sha256"].get(k) == h, f"Missing/wrong hash for {k} in B0-only"
+
+    # 2) Mixed B0 + fusion CLI run
+    wifi_cfg, video_cfg, fusion_cfg = _make_cfgs(wifi_ckpt, video_ckpts, scheme=3)
+    hb = HeteroBayesFusionNet(wifi_cfg, video_cfg, fusion_cfg)
+    hb_lit = HeteroBayesLitModule(hb, optimizer=lambda params: torch.optim.AdamW(params, lr=1e-3))
+    hb_ckpt_path = tmp_path / "hb_mixed.ckpt"
+    torch.save(
+        {
+            "state_dict": hb_lit.state_dict(),
+            "r1_net_config": hb_lit.extract_r1_net_config(),
+            "datamodule_hyper_parameters": {"split_protocol": "legacy_swap"},
+        },
+        hb_ckpt_path,
+    )
+    # Bypass expected_split_protocol check inside fusion_ckpt load by passing legacy override
+    out_mix = tmp_path / "b0_plus_hb.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_r1_degradation_grid.py",
+            "--data-dir", str(data_dir),
+            "--split-protocol", "legacy_swap",
+            "--split", "test",
+            "--wifi-ckpt", wifi_ckpt,
+            "--video-ckpts", *v_args,
+            "--hetero-bayes-ckpt", str(hb_ckpt_path),
+            "-o", f"model.net.wifi_config.pretrained_path={wifi_ckpt}",
+            "-o", f"model.net.video_config.pretrained_list=[{','.join(video_ckpts)}]",
+            "-o", "model.net.wifi_config.expected_split_protocol=null",
+            "-o", "model.net.video_config.expected_split_protocol=null",
+            "-o", "data.split_protocol=legacy_swap",
+            "--video-list", "3", "5", "4", "2", "1",
+            "--fusion-video-scheme", "3",
+            "--device", "cpu",
+            "--output-json", str(out_mix),
+        ],
+    )
+    eval_grid_mod.main()
+    rep_mix = json.loads(out_mix.read_text(encoding="utf-8"))
+    for k, h in expected_hashes.items():
+        assert rep_mix["meta"]["checkpoint_sha256"].get(k) == h, f"Missing/wrong hash for {k} in B0+fusion"
+    assert rep_mix["meta"]["checkpoint_sha256"].get("HeteroBayes") == compute_file_sha256(hb_ckpt_path)
+    assert rep_mix["meta"]["net_config_source"]["HeteroBayes"] == "checkpoint_r1_net_config"
+
+
+def test_codex_r1_p2_1_git_provenance_no_git_dir(tmp_path: Path) -> None:
+    """Outside a git worktree, code_git_dirty must be None and code_git_verified must be False."""
+    from scripts.eval_r1_degradation_grid import get_git_provenance_info
+
+    head_no_git, dirty_no_git, verified_no_git = get_git_provenance_info(tmp_path)
+    assert head_no_git == "unknown"
+    assert dirty_no_git is None
+    assert verified_no_git is False
+
+    head_ok, dirty_ok, verified_ok = get_git_provenance_info(ROOT)
+    assert len(head_ok) == 40
+    assert isinstance(dirty_ok, bool)
+    assert verified_ok is True

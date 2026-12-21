@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -27,6 +28,7 @@ import numpy as np
 import scipy.io as scio
 import scipy.stats
 import torch
+import yaml
 from torch import nn
 
 # Ensure project root importability when executed directly as a script
@@ -64,7 +66,11 @@ from src.data.sensor_corruptions import (
     resolve_freeze_source_indices,
 )
 from src.models.components.detection_lenet import DetectionLeNet
-from src.models.components.pretrained_utils import load_video_backbones, load_wifi_backbone
+from src.models.components.pretrained_utils import (
+    _resolve_video_ckpt_path,
+    load_video_backbones,
+    load_wifi_backbone,
+)
 
 DEFAULT_VISUAL_REGIMES: Tuple[str, ...] = (
     "clean",
@@ -156,8 +162,12 @@ def compute_min_guard_gap_sec(
     return int(min(int(d.min()) for d in diffs))
 
 
-def get_git_provenance(project_root: Path) -> Tuple[str, bool]:
-    """Return ``(git_head_sha, is_dirty)`` cleanly without raising if git is unavailable."""
+def get_git_provenance_info(project_root: Path) -> Tuple[str, Optional[bool], bool]:
+    """Return ``(git_head_sha, is_dirty_or_none, git_verified)`` safely.
+
+    Outside a git worktree (e.g., ``git archive``), returns ``("unknown", None, False)``
+    so callers never misreport ``code_git_dirty=False`` as verified clean.
+    """
     try:
         head = subprocess.run(
             ["git", "rev-parse", "HEAD"],
@@ -175,9 +185,15 @@ def get_git_provenance(project_root: Path) -> Tuple[str, bool]:
             timeout=5,
             check=True,
         ).stdout.strip()
-        return head, bool(status)
+        return head, bool(status), True
     except Exception:
-        return "unknown", False
+        return "unknown", None, False
+
+
+def get_git_provenance(project_root: Path) -> Tuple[str, Optional[bool]]:
+    """Return ``(git_head_sha, is_dirty_or_none)`` cleanly without raising if git is unavailable."""
+    head, dirty, _ = get_git_provenance_info(project_root)
+    return head, dirty
 
 
 def verify_gt_identity(
@@ -1029,7 +1045,7 @@ def run_degradation_grid_evaluation(
     timestamps_np = np.asarray(timestamps_list, dtype=np.int64)
     split_indices_sha256 = compute_indices_sha256(timestamps_list)
     project_root = Path(__file__).resolve().parents[1]
-    git_head, git_dirty = get_git_provenance(project_root)
+    git_head, git_dirty, git_verified = get_git_provenance_info(project_root)
 
     base_meta: Dict[str, Any] = {
         "eval_seed": int(eval_seed),
@@ -1043,7 +1059,8 @@ def run_degradation_grid_evaluation(
         "min_guard_gap_sec": None,
         "checkpoint_sha256": {},
         "code_git_head": git_head,
-        "code_git_dirty": bool(git_dirty),
+        "code_git_dirty": git_dirty,
+        "code_git_verified": bool(git_verified),
         "freeze_boundary_rule": str(freeze_boundary_rule),
         "num_samples": int(len(targets_np)),
         "models": [r.name for r in runners],
@@ -1202,24 +1219,199 @@ def run_degradation_grid_evaluation(
     return report
 
 
-def _load_lightning_ckpt_model(
+_R1_NET_INFERENCE_KEYS: Tuple[str, ...] = (
+    "use_quality_cues",
+    "use_vis_quality_cues",
+    "use_wifi_quality_cues",
+    "use_wifi_energy_deficit_cue",
+    "use_alpha_calib",
+    "gain_mode",
+    "scale_wifi_var_by_alpha",
+    "lambda_alpha",
+    "alpha_min",
+    "alpha_max",
+    "equal_ridge_weight",
+    "eps_alpha",
+    "log_var_min",
+    "log_var_max",
+    "hidden_dim",
+    "wifi_proj_dim",
+    "video_norm_mode",
+    "cue_eps",
+)
+
+
+def _is_concrete_yaml_value(val: Any) -> bool:
+    """Return False for OmegaConf interpolation strings like ``${...}``."""
+    if isinstance(val, str) and "${" in val:
+        return False
+    return True
+
+
+def _find_sibling_hydra_config(ckpt_path: Path) -> Optional[Path]:
+    """Locate sibling ``.hydra/config.yaml`` for a Lightning checkpoint in standard Hydra layout."""
+    for base in (ckpt_path.parent.parent, ckpt_path.parent):
+        cand = base / ".hydra" / "config.yaml"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _extract_recovered_net_config(
+    ckpt: Any,
+    ckpt_path: Path,
+) -> Tuple[Optional[Dict[str, Any]], str, Optional[str]]:
+    """Resolve effective Route 1 net config with 3-tier priority.
+
+    Returns ``(net_config_dict_or_none, source_tag, source_path_or_none)``:
+        1. ``checkpoint_r1_net_config``: embedded plain-Python dict saved on new checkpoints.
+        2. ``sibling_hydra_config``: sibling ``.hydra/config.yaml`` next to legacy checkpoints.
+        3. ``default_experiment_fallback``: neither present; caller relies on composed defaults.
+    """
+    if isinstance(ckpt, dict) and isinstance(ckpt.get("r1_net_config"), dict):
+        raw_cfg = dict(ckpt["r1_net_config"])
+        if "video_norm_mode" not in raw_cfg and "rgb_norm_mode" in raw_cfg:
+            raw_cfg["video_norm_mode"] = raw_cfg["rgb_norm_mode"]
+        return raw_cfg, "checkpoint_r1_net_config", str(ckpt_path)
+
+    hydra_cfg_path = _find_sibling_hydra_config(ckpt_path)
+    if hydra_cfg_path is not None:
+        try:
+            raw_yaml = yaml.safe_load(hydra_cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            raw_yaml = None
+        if isinstance(raw_yaml, dict):
+            model_sec = raw_yaml.get("model")
+            net_sec = model_sec.get("net") if isinstance(model_sec, dict) else None
+            if isinstance(net_sec, dict):
+                recovered: Dict[str, Any] = {}
+                target_str = str(net_sec.get("_target_", ""))
+                if target_str.endswith("HeteroBayesFusionNet"):
+                    recovered["net_class"] = "HeteroBayesFusionNet"
+                elif target_str.endswith("DetGateFusionNet"):
+                    recovered["net_class"] = "DetGateFusionNet"
+                for k in _R1_NET_INFERENCE_KEYS:
+                    if k in net_sec and _is_concrete_yaml_value(net_sec[k]):
+                        recovered[k] = net_sec[k]
+                if "video_norm_mode" not in recovered and "rgb_norm_mode" in net_sec:
+                    if _is_concrete_yaml_value(net_sec["rgb_norm_mode"]):
+                        recovered["video_norm_mode"] = net_sec["rgb_norm_mode"]
+                fc = net_sec.get("fusion_config")
+                if isinstance(fc, dict):
+                    for fk in ("fusion_video_scheme", "video_indices", "output_size"):
+                        if fk in fc and _is_concrete_yaml_value(fc[fk]):
+                            recovered[fk] = fc[fk]
+                if recovered:
+                    return recovered, "sibling_hydra_config", str(hydra_cfg_path)
+
+    return None, "default_experiment_fallback", None
+
+
+def _override_touches_net_key(overrides: Sequence[str], key: str) -> bool:
+    """Return True if any explicit Hydra CLI override targets ``model.net.<key>``."""
+    prefixes = (
+        f"model.net.{key}=",
+        f"+model.net.{key}=",
+        f"++model.net.{key}=",
+        f"~model.net.{key}",
+    )
+    return any(str(ov).startswith(prefixes) for ov in overrides)
+
+
+def _snapshot_effective_net_config(net: nn.Module) -> Dict[str, Any]:
+    """Snapshot effective inference-relevant attributes directly from an instantiated network."""
+    snap: Dict[str, Any] = {
+        "net_class": net.__class__.__name__,
+    }
+    if hasattr(net, "fusion_video_scheme"):
+        snap["fusion_video_scheme"] = int(net.fusion_video_scheme)
+    if hasattr(net, "video_list"):
+        snap["video_list"] = [int(c) for c in list(net.video_list)]
+    if hasattr(net, "output_size"):
+        snap["output_size"] = int(net.output_size)
+    for k in _R1_NET_INFERENCE_KEYS:
+        if hasattr(net, k):
+            val = getattr(net, k)
+            if isinstance(val, bool):
+                snap[k] = bool(val)
+            elif isinstance(val, (int, float, str)):
+                snap[k] = val
+    return snap
+
+
+def _load_lightning_ckpt_model_with_meta(
     experiment: str,
     ckpt_path: str,
     overrides: Sequence[str],
     project_root: Path,
-) -> Tuple[nn.Module, Optional[Dict[str, Any]], Optional[str]]:
+    *,
+    explicit_experiment: bool = False,
+) -> Tuple[nn.Module, Optional[Dict[str, Any]], Optional[str], Dict[str, Any]]:
     import hydra
     from hydra import compose, initialize_config_dir
     from hydra.core.global_hydra import GlobalHydra
     from omegaconf import open_dict
 
+    ckpt_p = Path(ckpt_path)
+    ckpt = torch.load(str(ckpt_p), map_location="cpu", weights_only=False)
+    state_dict = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
+    ckpt_dm_hparams = (
+        dict(ckpt["datamodule_hyper_parameters"])
+        if isinstance(ckpt, dict) and isinstance(ckpt.get("datamodule_hyper_parameters"), dict)
+        else None
+    )
+
+    recovered_cfg, net_cfg_source, net_cfg_path = _extract_recovered_net_config(ckpt, ckpt_p)
+
+    # Auto-align default experiment when bare path points to a different Route 1 architecture
+    eff_experiment = experiment
+    if not explicit_experiment and recovered_cfg is not None:
+        r_cls = recovered_cfg.get("net_class")
+        if r_cls == "HeteroBayesFusionNet" and experiment == "proto_b_r1_det_gate":
+            eff_experiment = "proto_b_r1_hetero_bayes"
+        elif r_cls == "DetGateFusionNet" and experiment == "proto_b_r1_hetero_bayes":
+            eff_experiment = "proto_b_r1_det_gate"
+    if (
+        not explicit_experiment
+        and net_cfg_source == "default_experiment_fallback"
+        and eff_experiment == "proto_b_r1_hetero_bayes"
+        and isinstance(state_dict, dict)
+        and any("wifi_ref_log_energy" in k for k in state_dict.keys())
+    ):
+        eff_experiment = "proto_b_r1_hetero_v2"
+
     config_dir = str(project_root / "configs")
-    full_overrides = [f"experiment={experiment}"] + list(overrides)
+    full_overrides = [f"experiment={eff_experiment}"] + list(overrides)
     GlobalHydra.instance().clear()
     with initialize_config_dir(version_base="1.3", config_dir=config_dir):
         cfg = compose(config_name="train.yaml", overrides=full_overrides)
     with open_dict(cfg):
         cfg.paths.root_dir = str(project_root)
+
+        # Apply recovered config keys for Route 1 models unless explicitly overridden on CLI
+        target_str = str(cfg.model.net.get("_target_", ""))
+        is_r1_net = target_str.endswith("HeteroBayesFusionNet") or target_str.endswith("DetGateFusionNet")
+        if recovered_cfg is not None and is_r1_net:
+            if target_str.endswith("HeteroBayesFusionNet"):
+                from src.models.components.heteroscedastic_fusion import HeteroBayesFusionNet
+
+                valid_init_keys = set(inspect.signature(HeteroBayesFusionNet.__init__).parameters.keys())
+            else:
+                from src.models.components.heteroscedastic_fusion import DetGateFusionNet
+
+                valid_init_keys = set(inspect.signature(DetGateFusionNet.__init__).parameters.keys())
+
+            for k in _R1_NET_INFERENCE_KEYS:
+                if k in recovered_cfg and k in valid_init_keys and not _override_touches_net_key(overrides, k):
+                    cfg.model.net[k] = recovered_cfg[k]
+            if "fusion_video_scheme" in recovered_cfg and not _override_touches_net_key(overrides, "fusion_config"):
+                cfg.model.net.fusion_config.fusion_video_scheme = int(recovered_cfg["fusion_video_scheme"])
+            if "video_list" in recovered_cfg and not _override_touches_net_key(overrides, "fusion_config"):
+                cfg.model.net.fusion_config.video_indices = [int(c) for c in recovered_cfg["video_list"]]
+            elif "video_indices" in recovered_cfg and not _override_touches_net_key(overrides, "fusion_config"):
+                cfg.model.net.fusion_config.video_indices = [int(c) for c in recovered_cfg["video_indices"]]
+            if "output_size" in recovered_cfg and not _override_touches_net_key(overrides, "fusion_config"):
+                cfg.model.net.fusion_config.output_size = int(recovered_cfg["output_size"])
 
     cfg_split_protocol = (
         str(cfg.data.split_protocol)
@@ -1228,24 +1420,48 @@ def _load_lightning_ckpt_model(
     )
 
     model = hydra.utils.instantiate(cfg.model)
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    state_dict = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
-    ckpt_dm_hparams = (
-        dict(ckpt["datamodule_hyper_parameters"])
-        if isinstance(ckpt, dict) and isinstance(ckpt.get("datamodule_hyper_parameters"), dict)
-        else None
-    )
     model.load_state_dict(state_dict, strict=True)
     model.eval()
+
+    net = getattr(model, "net", model)
+    net_cfg_info: Dict[str, Any] = {
+        "experiment": eff_experiment,
+        "net_config_source": net_cfg_source,
+        "net_config_path": net_cfg_path,
+        "effective_net_config": _snapshot_effective_net_config(net),
+    }
+    setattr(model, "_r1_net_config_info", net_cfg_info)
+    return model, ckpt_dm_hparams, cfg_split_protocol, net_cfg_info
+
+
+def _load_lightning_ckpt_model(
+    experiment: str,
+    ckpt_path: str,
+    overrides: Sequence[str],
+    project_root: Path,
+) -> Tuple[nn.Module, Optional[Dict[str, Any]], Optional[str]]:
+    model, ckpt_dm_hparams, cfg_split_protocol, _ = _load_lightning_ckpt_model_with_meta(
+        experiment, ckpt_path, overrides, project_root, explicit_experiment=True
+    )
     return model, ckpt_dm_hparams, cfg_split_protocol
 
 
 def _infer_experiment_from_ckpt(ckpt_path: Path, default_experiment: str) -> str:
-    """Infer v2 experiment name from checkpoint state_dict keys when no ``exp::`` prefix is given."""
+    """Infer experiment name from checkpoint config / state_dict when no ``exp::`` prefix is given."""
     if default_experiment not in ("proto_b_r1_hetero_bayes", "proto_b_r1_det_gate"):
         return default_experiment
     try:
         ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+        if isinstance(ckpt, dict) and isinstance(ckpt.get("r1_net_config"), dict):
+            cls_name = ckpt["r1_net_config"].get("net_class")
+            if cls_name == "DetGateFusionNet":
+                return "proto_b_r1_det_gate"
+            if cls_name == "HeteroBayesFusionNet":
+                return (
+                    "proto_b_r1_hetero_v2"
+                    if ckpt["r1_net_config"].get("use_wifi_energy_deficit_cue")
+                    else "proto_b_r1_hetero_bayes"
+                )
         sd = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
         if isinstance(sd, dict) and any("wifi_ref_log_energy" in k for k in sd.keys()):
             if default_experiment == "proto_b_r1_hetero_bayes":
@@ -1253,6 +1469,28 @@ def _infer_experiment_from_ckpt(ckpt_path: Path, default_experiment: str) -> str
     except Exception:
         pass
     return default_experiment
+
+
+def _load_model_spec_with_meta(
+    spec: str,
+    *,
+    default_experiment: str,
+    extra_overrides: Sequence[str],
+    project_root: Path,
+) -> Tuple[str, nn.Module, Optional[Dict[str, Any]], Optional[str], Path, Dict[str, Any]]:
+    """Parse ``ckpt_path`` or ``experiment::ckpt_path`` with full config recovery metadata."""
+    if "::" in spec:
+        exp_name, ckpt_path = spec.split("::", 1)
+        resolved = resolve_ckpt_path(ckpt_path, project_root)
+        explicit_exp = True
+    else:
+        resolved = resolve_ckpt_path(spec, project_root)
+        exp_name = default_experiment
+        explicit_exp = False
+    model, ckpt_dm_hparams, cfg_split_protocol, net_cfg_info = _load_lightning_ckpt_model_with_meta(
+        exp_name, str(resolved), extra_overrides, project_root, explicit_experiment=explicit_exp
+    )
+    return str(net_cfg_info["experiment"]), model, ckpt_dm_hparams, cfg_split_protocol, resolved, net_cfg_info
 
 
 def _load_model_spec(
@@ -1263,14 +1501,11 @@ def _load_model_spec(
     project_root: Path,
 ) -> Tuple[str, nn.Module, Optional[Dict[str, Any]], Optional[str], Path]:
     """Parse ``ckpt_path`` or ``experiment::ckpt_path`` into ``(label, model, dm_hparams, cfg_proto, resolved_path)``."""
-    if "::" in spec:
-        exp_name, ckpt_path = spec.split("::", 1)
-        resolved = resolve_ckpt_path(ckpt_path, project_root)
-    else:
-        resolved = resolve_ckpt_path(spec, project_root)
-        exp_name = _infer_experiment_from_ckpt(resolved, default_experiment)
-    model, ckpt_dm_hparams, cfg_split_protocol = _load_lightning_ckpt_model(
-        exp_name, str(resolved), extra_overrides, project_root
+    exp_name, model, ckpt_dm_hparams, cfg_split_protocol, resolved, _ = _load_model_spec_with_meta(
+        spec,
+        default_experiment=default_experiment,
+        extra_overrides=extra_overrides,
+        project_root=project_root,
     )
     return exp_name, model, ckpt_dm_hparams, cfg_split_protocol, resolved
 
@@ -1405,6 +1640,8 @@ def main() -> None:
     loaded_resnets: Optional[nn.ModuleList] = None
 
     ckpt_sha256: Dict[str, str] = {}
+    net_config_source: Dict[str, str] = {}
+    effective_net_config: Dict[str, Dict[str, Any]] = {}
     ckpt_specs = [
         ("B1_hdanet", args.b1_ckpt, "proto_b_hdanet"),
         ("B2_matched_nowifi", args.b2_ckpt, "proto_b_matched_nowifi"),
@@ -1414,13 +1651,15 @@ def main() -> None:
     for label, spec, default_exp in ckpt_specs:
         if not spec:
             continue
-        _, mod, ckpt_dm_hparams, cfg_split_protocol, resolved_ckpt = _load_model_spec(
+        _, mod, ckpt_dm_hparams, cfg_split_protocol, resolved_ckpt, net_cfg_info = _load_model_spec_with_meta(
             spec,
             default_experiment=default_exp,
             extra_overrides=args.override,
             project_root=project_root,
         )
         ckpt_sha256[label] = compute_file_sha256(resolved_ckpt)
+        net_config_source[label] = str(net_cfg_info["net_config_source"])
+        effective_net_config[label] = dict(net_cfg_info["effective_net_config"])
         validate_checkpoint_eval_contract(
             model_name=label,
             model=mod,
@@ -1439,6 +1678,17 @@ def main() -> None:
     # Build B0_wifi, B0_vis, SimpleAvg runners
     expected_proto = "contiguous_guard" if args.split_protocol == "contiguous_guard" else None
     if args.wifi_ckpt and args.video_ckpts:
+        wifi_resolved = resolve_ckpt_path(args.wifi_ckpt, project_root)
+        ckpt_sha256["B0_wifi"] = compute_file_sha256(wifi_resolved)
+        for i in range(int(args.fusion_video_scheme)):
+            cam_id = int(args.video_list[i])
+            cam_path = _resolve_video_ckpt_path(
+                list(args.video_ckpts),
+                cam_id,
+                expected_split_protocol=expected_proto,
+            )
+            cam_resolved = resolve_ckpt_path(cam_path, project_root)
+            ckpt_sha256[f"B0_video_v{cam_id}"] = compute_file_sha256(cam_resolved)
         lenet, _ = load_wifi_backbone(
             {
                 "pretrained_path": args.wifi_ckpt,
@@ -1503,6 +1753,8 @@ def main() -> None:
             "split": args.split,
             "min_guard_gap_sec": min_guard_gap_sec,
             "checkpoint_sha256": ckpt_sha256,
+            "net_config_source": net_config_source,
+            "effective_net_config": effective_net_config,
             "wifi_file": args.wifi_file,
             "r1_wifi_dir": args.r1_wifi_dir,
         },
